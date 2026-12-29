@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <rect width="128" height="128" rx="26" fill="#1E4D6B"/>
+  <!-- Vermilion sun beacon above open book -->
+  <circle cx="64" cy="24" r="6.5" fill="#C84B31"/>
+  <!-- Open book pages at apex -->
+  <path d="M62.5 53V34L48 28.5V46.5L62.5 53Z" fill="#F6F4EE"/>
+  <path d="M65.5 53V34L80 28.5V46.5L65.5 53Z" fill="#F6F4EE"/>
+  <!-- Temple pediment eaves -->
+  <path d="M44 37L24 50L28 55H46L58 46L44 37Z" fill="#F6F4EE"/>
+  <path d="M84 37L104 50L100 55H82L70 46L84 37Z" fill="#F6F4EE"/>
+  <!-- Classical serif A with side columns -->
+  <path d="M31 59H44L35 79H31V59Z" fill="#F6F4EE"/>
+  <path d="M97 59H84L93 79H97V59Z" fill="#F6F4EE"/>
+  <path d="M64 56L33 102H26V108H50V102H44.5L51 90H77L83.5 102H78V108H102V102H95L64 56ZM55.8 81L64 66.5L72.2 81H55.8Z" fill="#F6F4EE"/>
+</svg>
