@@ -1,0 +1,186 @@
+name: Release Executables
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag de versión para publicar (ej. v2.2.0)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-release:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_name: ateneo.exe
+            asset_bin: ateneo-windows-x86_64.exe
+            archive_name: Ateneo-Windows-x86_64-Portable.zip
+            is_windows: true
+          - label: Linux x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin_name: ateneo
+            asset_bin: ateneo-linux-x86_64
+            archive_name: Ateneo-Linux-x86_64.tar.gz
+            is_windows: false
+          - label: macOS Apple Silicon (arm64)
+            os: macos-14
+            target: aarch64-apple-darwin
+            bin_name: ateneo
+            asset_bin: ateneo-macos-arm64
+            archive_name: Ateneo-macOS-arm64.tar.gz
+            is_windows: false
+          - label: macOS Intel (x86_64)
+            os: macos-13
+            target: x86_64-apple-darwin
+            bin_name: ateneo
+            asset_bin: ateneo-macos-x86_64
+            archive_name: Ateneo-macOS-x86_64.tar.gz
+            is_windows: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build static release executable (Windows)
+        if: matrix.is_windows
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Build release executable (Unix)
+        if: ${{ !matrix.is_windows }}
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package Windows Portable Friend Bundle
+        if: matrix.is_windows
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, dist/bundle | Out-Null
+          $bin = "target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          Copy-Item $bin "dist/${{ matrix.asset_bin }}"
+          Copy-Item $bin "dist/bundle/Ateneo.exe"
+
+          @"
+          @echo off
+          title Ateneo — Tu Campus Lofi
+          echo Iniciando Ateneo en modo portable (tus datos se guardan dentro de esta carpeta)...
+          "%~dp0Ateneo.exe" --data-dir "%~dp0datos-ateneo"
+          "@ | Set-Content -Encoding ASCII "dist/bundle/Probar-Ateneo-Portable.bat"
+
+          @"
+          ATENEO — TU COMPAÑERO UNIVERSITARIO LOFI
+          ========================================
+
+          ¡Gracias por probar Ateneo! No requiere instalación ni internet para funcionar.
+
+          COMO INICIAR (2 pasos):
+          1. Extrae (descomprime) todo el contenido de este ZIP en una carpeta.
+          2. Haz doble clic en "Probar-Ateneo-Portable.bat" (o directamente en "Ateneo.exe").
+             Se abrirá automáticamente en tu navegador web.
+
+          NOTA DE WINDOWS:
+          Si Windows muestra "Windows protegió su PC", haz clic en "Más información"
+          y luego en "Ejecutar de todas formas".
+
+          QUE PROBAR PRIMERO:
+          - Crea tu cuenta o entra en "Entrar sin cuenta".
+          - Enciende el Mini-Deck Lofi en la barra izquierda (lluvia, acordes y café).
+          - Explora el Arcade (5 minijuegos + Palabra del Campus diaria).
+          - Abre tu Cofre Diario, personaliza tu mascota en la Tienda Lofi y prueba la Ruleta.
+          - Sube una captura de tu horario (Ctrl+V) o dicta un parcial por voz.
+          "@ | Set-Content -Encoding UTF8 "dist/bundle/LEEME-PARA-PROBAR.txt"
+
+          Compress-Archive -Path "dist/bundle/*" -DestinationPath "dist/${{ matrix.archive_name }}" -Force
+
+      - name: Package Unix Archive
+        if: ${{ !matrix.is_windows }}
+        run: |
+          mkdir -p dist/bundle
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/${{ matrix.asset_bin }}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/bundle/ateneo"
+          chmod +x "dist/${{ matrix.asset_bin }}" "dist/bundle/ateneo"
+          cat << 'EOF' > dist/bundle/LEEME-PARA-PROBAR.txt
+          ATENEO — TU COMPAÑERO UNIVERSITARIO LOFI
+          ========================================
+          Ejecuta en tu terminal:
+            chmod +x ./ateneo
+            ./ateneo --data-dir ./datos-ateneo
+          Se abrirá automáticamente en tu navegador.
+          EOF
+          tar -czf "dist/${{ matrix.archive_name }}" -C dist/bundle .
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/${{ matrix.asset_bin }}
+            dist/${{ matrix.archive_name }}
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-release
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: "Ateneo ${{ inputs.tag || github.ref_name }} — Cozy Lofi Campus"
+          generate_release_notes: true
+          body: |
+            ## 🌅 Ateneo — Tu Compañero Universitario Lofi
+
+            Ejecutables **100% autocontenidos** (sin instalación ni dependencias externas): toda la interfaz Lofi, el catálogo oficial PUJ y la base de datos van embebidos dentro de un solo archivo.
+
+            ### 📦 Descarga rápida para probar o compartir con amigos
+            - **Windows (Recomendado para enviar a amigos)**: descarga `Ateneo-Windows-x86_64-Portable.zip`, descomprime y haz doble clic en `Probar-Ateneo-Portable.bat` (o directamente en `Ateneo.exe`).
+            - **macOS (Apple Silicon M1/M2/M3/M4)**: `Ateneo-macOS-arm64.tar.gz`
+            - **macOS (Intel)**: `Ateneo-macOS-x86_64.tar.gz`
+            - **Linux (x86_64)**: `Ateneo-Linux-x86_64.tar.gz`
+
+            ### ✨ Novedades principales
+            - **Identidad 100% Modo Lofi** con Mini-Deck Lofi generativo (acordes, lluvia, cafetería, vinilo y teclas suaves).
+            - **Arcade Estudiantil**: 5 minijuegos (*Duelo de Tarjetas, Memoria Lofi, Sprint Mental, Café Typing Lofi* y *Palabra del Campus*).
+            - **Rachas blindadas con Escudos ❄️, Cofre Diario, Misiones, Mascota SVG animada, Tienda Lofi y 22 Logros**.
+            - **Rincón Lofi pantalla completa**, **Ruleta Anti-Procrastinación** y tarjeta **Ateneo Wrapped** descargable en PNG HD.
+            - **Multiusuario, Catálogo PUJ (7,846 asignaturas), Círculo de Amigos, Huecos en Común y Reto Cooperativo en Parche**.
+          files: |
+            release-assets/*
