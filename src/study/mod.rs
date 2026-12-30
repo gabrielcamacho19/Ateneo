@@ -1,7 +1,11 @@
-use chrono::{Duration, NaiveDate};
+use std::collections::BTreeMap;
+
+use chrono::{Datelike, Duration, NaiveDate};
 
 use crate::models::{
-    AcademicOverviewGrades, Course, CourseGradeSummary, Flashcard, GradeItem,
+    parse_hhmm_to_minutes, weekday_name_es, AcademicAlert, AcademicAnalytics, AcademicEvent,
+    AcademicOverviewGrades, AcademicTask, Course, CourseGradeSummary, Flashcard, GradeItem,
+    ScheduleBlock, StudyHeatmapDay, StudyPlanSuggestion, StudySession,
 };
 
 /// Compute detailed weighted grade breakdown and "minimum needed on remaining weight"
@@ -197,6 +201,367 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
+fn minutes_to_hhmm(mins: i32) -> String {
+    let c = mins.clamp(0, 23 * 60 + 59);
+    format!("{:02}:{:02}", c / 60, c % 60)
+}
+
+/// Computes an 84-day (12-week) study heatmap, current/longest streak,
+/// holistic Academic Health Score (0–100), actionable alerts, and
+/// conflict-free study block suggestions ahead of upcoming exams.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_academic_analytics(
+    today: NaiveDate,
+    grades: &AcademicOverviewGrades,
+    blocks: &[ScheduleBlock],
+    events: &[AcademicEvent],
+    tasks: &[AcademicTask],
+    sessions: &[StudySession],
+    flashcards: &[Flashcard],
+    weekly_goal_minutes: i32,
+) -> AcademicAnalytics {
+    // 1. Aggregate study minutes by YYYY-MM-DD across last 84 days
+    let start_84 = today - Duration::days(83);
+    let mut by_day: BTreeMap<String, i32> = BTreeMap::new();
+    let mut weekly_minutes = 0_i32;
+    let week_start = today - Duration::days(6);
+
+    for s in sessions {
+        let day_key = s.completed_at.get(0..10).unwrap_or("");
+        if let Ok(dt) = NaiveDate::parse_from_str(day_key, "%Y-%m-%d") {
+            if dt >= start_84 && dt <= today {
+                *by_day.entry(day_key.to_string()).or_insert(0) += s.duration_minutes.max(0);
+            }
+            if dt >= week_start && dt <= today {
+                weekly_minutes += s.duration_minutes.max(0);
+            }
+        }
+    }
+
+    let mut heatmap = Vec::with_capacity(84);
+    let mut total_84 = 0_i32;
+    let mut longest_streak = 0_i32;
+    let mut running_streak = 0_i32;
+
+    for offset in 0..84_i64 {
+        let dt = start_84 + Duration::days(offset);
+        let key = dt.format("%Y-%m-%d").to_string();
+        let mins = *by_day.get(&key).unwrap_or(&0);
+        total_84 += mins;
+        if mins > 0 {
+            running_streak += 1;
+            if running_streak > longest_streak {
+                longest_streak = running_streak;
+            }
+        } else {
+            running_streak = 0;
+        }
+        let level = match mins {
+            0 => 0,
+            1..=25 => 1,
+            26..=60 => 2,
+            61..=119 => 3,
+            _ => 4,
+        };
+        heatmap.push(StudyHeatmapDay {
+            date: key,
+            minutes: mins,
+            level,
+        });
+    }
+
+    // Current streak (counts backward from today, allowing today to still be in progress if yesterday was studied)
+    let mut current_streak = 0_i32;
+    let mut check_day = today;
+    if *by_day.get(&check_day.format("%Y-%m-%d").to_string()).unwrap_or(&0) == 0 {
+        check_day -= Duration::days(1);
+    }
+    while check_day >= start_84 {
+        let k = check_day.format("%Y-%m-%d").to_string();
+        if *by_day.get(&k).unwrap_or(&0) > 0 {
+            current_streak += 1;
+            check_day -= Duration::days(1);
+        } else {
+            break;
+        }
+    }
+
+    // 2. Academic Health Score (0..=100)
+    // - GPA ratio (40 pts)
+    let gpa_pts = match grades.semester_gpa {
+        Some(gpa) if grades.scale_max > 0.0 => {
+            ((gpa / grades.scale_max).clamp(0.0, 1.0) * 40.0).round() as i32
+        }
+        _ => 30, // neutral baseline before grades arrive
+    };
+
+    // - Attendance safety margin (20 pts)
+    let max_abs_ratio = grades
+        .courses
+        .iter()
+        .map(|c| c.absence_percent / 100.0)
+        .fold(0.0_f64, f64::max);
+    let abs_pts = ((1.0 - max_abs_ratio.clamp(0.0, 1.0)) * 20.0).round() as i32;
+
+    // - Task execution / overdue penalty (20 pts)
+    let today_str = today.format("%Y-%m-%d").to_string();
+    let overdue_tasks = tasks
+        .iter()
+        .filter(|t| {
+            t.status != "done"
+                && t.due_date
+                    .as_deref()
+                    .map(|d| d < today_str.as_str())
+                    .unwrap_or(false)
+        })
+        .count();
+    let pending_tasks = tasks.iter().filter(|t| t.status != "done").count();
+    let task_pts = (20 - (overdue_tasks as i32 * 6) - ((pending_tasks as i32 - 3).max(0) * 2)).clamp(4, 20);
+
+    // - Weekly study consistency vs goal (20 pts)
+    let goal = weekly_goal_minutes.max(60) as f64;
+    let study_pts = (((weekly_minutes as f64 / goal).clamp(0.0, 1.0) * 16.0)
+        + (current_streak.min(4) as f64))
+        .round() as i32;
+
+    let health_score = (gpa_pts + abs_pts + task_pts + study_pts).clamp(0, 100);
+    let health_label = match health_score {
+        85..=100 => "Sobresaliente",
+        70..=84 => "Sólido y en control",
+        50..=69 => "Requiere foco",
+        _ => "Atención prioritaria",
+    }
+    .to_string();
+
+    // 3. Actionable Academic Alerts
+    let mut alerts = Vec::new();
+    for cs in &grades.courses {
+        if cs.absence_percent >= 70.0 {
+            alerts.push(AcademicAlert {
+                severity: if cs.absence_percent >= 85.0 { "danger" } else { "warn" }.into(),
+                title: format!("Margen de fallas bajo en {}", cs.course.name),
+                detail: format!(
+                    "Llevas {}/{} fallas ({:.0}%). Evita faltar a las próximas sesiones.",
+                    cs.course.absences, cs.course.max_absences, cs.absence_percent
+                ),
+                action_route: "materias".into(),
+                action_label: "Revisar materia".into(),
+            });
+        }
+        if cs.pass_status == "exigente" || cs.pass_status == "imposible" {
+            let need_txt = cs
+                .needed_to_pass
+                .map(|n| format!("{n:.2}"))
+                .unwrap_or_else(|| "—".into());
+            alerts.push(AcademicAlert {
+                severity: if cs.pass_status == "imposible" { "danger" } else { "warn" }.into(),
+                title: format!("Prioridad académica: {}", cs.course.name),
+                detail: format!(
+                    "Necesitas {} en el {:.0}% restante para aprobar. Simula escenarios en el calculador What-If.",
+                    need_txt, cs.remaining_weight_percent
+                ),
+                action_route: "materias".into(),
+                action_label: "Abrir simulador".into(),
+            });
+        }
+    }
+
+    if overdue_tasks > 0 {
+        alerts.push(AcademicAlert {
+            severity: "danger".into(),
+            title: format!("Tienes {} entrega(s) vencida(s)", overdue_tasks),
+            detail: "Revisa el tablero de tareas para reprogramar o cerrar pendientes críticos.".into(),
+            action_route: "tareas".into(),
+            action_label: "Ir a tareas".into(),
+        });
+    }
+
+    let due_cards = flashcards
+        .iter()
+        .filter(|c| c.next_review <= today_str)
+        .count();
+    if due_cards >= 4 {
+        alerts.push(AcademicAlert {
+            severity: "info".into(),
+            title: format!("{due_cards} tarjetas SM-2 listas para repasar"),
+            detail: "Un repaso de 5 minutos hoy consolida tu memoria antes de los parciales.".into(),
+            action_route: "estudio".into(),
+            action_label: "Repasar ahora".into(),
+        });
+    }
+    alerts.truncate(4);
+
+    // 4. Smart Conflict-Free Study Plan ahead of upcoming exams/quizzes/deliverables
+    let study_plan = suggest_study_plan(today, blocks, events);
+
+    AcademicAnalytics {
+        health_score,
+        health_label,
+        current_streak_days: current_streak,
+        longest_streak_days: longest_streak,
+        total_study_minutes_84d: total_84,
+        weekly_goal_minutes: weekly_goal_minutes.max(60),
+        weekly_study_minutes: weekly_minutes,
+        heatmap,
+        alerts,
+        study_plan,
+    }
+}
+
+pub fn suggest_study_plan(
+    today: NaiveDate,
+    blocks: &[ScheduleBlock],
+    events: &[AcademicEvent],
+) -> Vec<StudyPlanSuggestion> {
+    let horizon = today + Duration::days(10);
+    let mut target_events: Vec<&AcademicEvent> = events
+        .iter()
+        .filter(|e| {
+            !e.completed
+                && matches!(
+                    e.category.as_str(),
+                    "parcial" | "quiz" | "sustentacion" | "entrega"
+                )
+        })
+        .filter(|e| {
+            NaiveDate::parse_from_str(&e.event_date, "%Y-%m-%d")
+                .map(|d| d >= today && d <= horizon)
+                .unwrap_or(false)
+        })
+        .collect();
+    target_events.sort_by(|a, b| a.event_date.cmp(&b.event_date));
+
+    let mut suggestions = Vec::new();
+    let mut used_slots: Vec<(String, i32, i32)> = Vec::new();
+
+    for ev in target_events.into_iter().take(3) {
+        let Ok(ev_date) = NaiveDate::parse_from_str(&ev.event_date, "%Y-%m-%d") else {
+            continue;
+        };
+        // Candidate prep days: 1 or 2 days before the exam (or today if tomorrow/today)
+        let mut candidate_days = Vec::new();
+        for back in [2_i64, 1_i64, 0_i64] {
+            let d = ev_date - Duration::days(back);
+            if d >= today && d <= ev_date {
+                candidate_days.push(d);
+            }
+        }
+
+        let mut scheduled_for_ev = 0;
+        for cand_date in candidate_days {
+            if scheduled_for_ev >= 2 || suggestions.len() >= 5 {
+                break;
+            }
+            let cand_str = cand_date.format("%Y-%m-%d").to_string();
+            let wd = cand_date.weekday().number_from_monday() as u8;
+            let mut busy: Vec<(i32, i32)> = Vec::new();
+
+            for b in blocks.iter().filter(|b| b.day_of_week == wd) {
+                if let (Some(s), Some(e)) = (
+                    parse_hhmm_to_minutes(&b.start_time),
+                    parse_hhmm_to_minutes(&b.end_time),
+                ) {
+                    busy.push((s, e));
+                }
+            }
+            for existing in events.iter().filter(|e| e.event_date == cand_str) {
+                if let (Some(s), Some(e)) = (
+                    parse_hhmm_to_minutes(&existing.start_time),
+                    parse_hhmm_to_minutes(&existing.end_time),
+                ) {
+                    busy.push((s, e));
+                }
+            }
+            for (ud, us, ue) in &used_slots {
+                if ud == &cand_str {
+                    busy.push((*us, *ue));
+                }
+            }
+
+            // If exam is on cand_date, don't suggest study AFTER exam starts
+            let day_end = if cand_date == ev_date {
+                parse_hhmm_to_minutes(&ev.start_time).unwrap_or(18 * 60) - 30
+            } else {
+                20 * 60
+            };
+            let day_start = 8 * 60;
+            if day_end - day_start < 60 {
+                continue;
+            }
+
+            busy.sort_by_key(|&(s, e)| (s, e));
+            let mut merged: Vec<(i32, i32)> = Vec::new();
+            for (s, e) in busy {
+                let cs = s.max(day_start);
+                let ce = e.min(day_end);
+                if cs >= ce {
+                    continue;
+                }
+                if let Some(last) = merged.last_mut() {
+                    if cs <= last.1 {
+                        last.1 = last.1.max(ce);
+                        continue;
+                    }
+                }
+                merged.push((cs, ce));
+            }
+
+            // Find first clean 90-min (or 60-min) gap with 15 min buffer after classes
+            let mut cursor = day_start;
+            let mut chosen: Option<(i32, i32)> = None;
+            let mut gaps = Vec::new();
+            for (s, e) in merged {
+                if s > cursor {
+                    gaps.push((cursor, s));
+                }
+                cursor = cursor.max(e + 15);
+            }
+            if cursor < day_end {
+                gaps.push((cursor, day_end));
+            }
+
+            for (gs, ge) in gaps {
+                let avail = ge - gs;
+                if avail >= 90 {
+                    chosen = Some((gs, gs + 90));
+                    break;
+                } else if avail >= 60 && chosen.is_none() {
+                    chosen = Some((gs, gs + 60));
+                }
+            }
+
+            if let Some((ss, se)) = chosen {
+                used_slots.push((cand_str.clone(), ss, se));
+                let days_before = (ev_date - cand_date).num_days();
+                let reason = match days_before {
+                    0 => format!("Repaso final antes de {}", ev.title),
+                    1 => format!("Simulacro y ejercicios un día antes de {}", ev.title),
+                    _ => format!("Sesión de preparación ({days_before} días antes de {})", ev.title),
+                };
+                suggestions.push(StudyPlanSuggestion {
+                    event_date: cand_str,
+                    day_name: weekday_name_es(wd).into(),
+                    start_time: minutes_to_hhmm(ss),
+                    end_time: minutes_to_hhmm(se),
+                    duration_minutes: se - ss,
+                    course_id: ev.course_id.clone(),
+                    course_name: if ev.course_name.is_empty() {
+                        ev.title.clone()
+                    } else {
+                        ev.course_name.clone()
+                    },
+                    target_event_title: ev.title.clone(),
+                    reason,
+                    color: ev.color.clone(),
+                });
+                scheduled_for_ev += 1;
+            }
+        }
+    }
+
+    suggestions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +687,69 @@ mod tests {
         let (reps3, _, interval3, _) = apply_sm2_review(&card, 1, today);
         assert_eq!(reps3, 0);
         assert_eq!(interval3, 1);
+    }
+
+    #[test]
+    fn computes_analytics_heatmap_streak_and_study_plan() {
+        let today = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        let overview = AcademicOverviewGrades {
+            scale_max: 5.0,
+            passing_grade: 3.0,
+            total_credits: 4.0,
+            semester_gpa: Some(4.2),
+            projected_gpa: Some(4.3),
+            courses: vec![],
+        };
+        let sessions = vec![
+            StudySession {
+                id: "s1".into(),
+                course_id: None,
+                course_name: "Cálculo".into(),
+                mode: "pomodoro".into(),
+                duration_minutes: 50,
+                notes: String::new(),
+                completed_at: "2026-03-10T10:00:00Z".into(),
+            },
+            StudySession {
+                id: "s2".into(),
+                course_id: None,
+                course_name: "Cálculo".into(),
+                mode: "pomodoro".into(),
+                duration_minutes: 40,
+                notes: String::new(),
+                completed_at: "2026-03-09T10:00:00Z".into(),
+            },
+        ];
+        let events = vec![AcademicEvent {
+            id: "e1".into(),
+            semester_id: "sem1".into(),
+            course_id: None,
+            title: "Parcial de Cálculo".into(),
+            course_name: "Cálculo".into(),
+            category: "parcial".into(),
+            event_date: "2026-03-12".into(),
+            start_time: "09:00".into(),
+            end_time: "11:00".into(),
+            location: "Salón 302".into(),
+            description: String::new(),
+            priority: "alta".into(),
+            recurrence_rule: None,
+            reminder_minutes: vec![60],
+            weight_percent: Some(25.0),
+            source: "voice".into(),
+            original_transcript: None,
+            audio_url: None,
+            completed: false,
+            color: "#C84B31".into(),
+            created_at: String::new(),
+        }];
+
+        let an = compute_academic_analytics(today, &overview, &[], &events, &[], &sessions, &[], 300);
+        assert_eq!(an.heatmap.len(), 84);
+        assert_eq!(an.current_streak_days, 2);
+        assert_eq!(an.weekly_study_minutes, 90);
+        assert!(an.health_score >= 60);
+        assert!(!an.study_plan.is_empty());
+        assert_eq!(an.study_plan[0].duration_minutes, 90);
     }
 }

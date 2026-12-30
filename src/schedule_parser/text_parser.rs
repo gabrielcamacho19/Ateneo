@@ -130,6 +130,38 @@ pub fn extract_time_pair(text: &str) -> Option<(String, String)> {
             return Some((format!("{h1:02}:{m1:02}"), format!("{h2:02}:{m2:02}")));
         }
     }
+
+    // Fallback: two adjacent HH:MM timestamps separated only by spaces (common when OCR omits thin hyphens)
+    let space_pair_re = Regex::new(
+        r"(?i)\b(\d{1,2}):(\d{2})\s*(am|pm|a\.m\.|p\.m\.)?\s+(\d{1,2}):(\d{2})\s*(am|pm|a\.m\.|p\.m\.)?\b",
+    )
+    .unwrap();
+    for cap in space_pair_re.captures_iter(text) {
+        let mut h1: i32 = cap[1].parse().ok()?;
+        let m1: i32 = cap[2].parse().ok()?;
+        let ap1 = cap.get(3).map(|v| v.as_str().to_lowercase());
+        let mut h2: i32 = cap[4].parse().ok()?;
+        let m2: i32 = cap[5].parse().ok()?;
+        let ap2 = cap.get(6).map(|v| v.as_str().to_lowercase());
+        if h1 > 23 || h2 > 23 || m1 > 59 || m2 > 59 {
+            continue;
+        }
+        if let Some(ref a) = ap1 {
+            if a.starts_with('p') && h1 < 12 { h1 += 12; }
+            else if a.starts_with('a') && h1 == 12 { h1 = 0; }
+        }
+        if let Some(ref a) = ap2 {
+            if a.starts_with('p') && h2 < 12 { h2 += 12; }
+            else if a.starts_with('a') && h2 == 12 { h2 = 0; }
+            if ap1.is_none() && a.starts_with('p') && h1 < 12 && h1 <= (h2 - 12) { h1 += 12; }
+        }
+        if h2 <= h1 && h2 < 12 {
+            h2 += 12;
+        }
+        if h2 > h1 || (h2 == h1 && m2 > m1) {
+            return Some((format!("{h1:02}:{m1:02}"), format!("{h2:02}:{m2:02}")));
+        }
+    }
     None
 }
 
@@ -178,12 +210,14 @@ pub fn detect_block_type(text: &str) -> String {
 
 pub fn clean_class_title(raw: &str, code: &str, room: &str, professor: &str) -> String {
     let mut s = raw.to_string();
-    // Remove time ranges
+    // Remove time ranges (with or without dash) and stray HH:MM timestamps
     let time_re = Regex::new(
         r"(?i)\b\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.)?\s*(?:[-–—]|a|hasta|to)\s*\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.)?\b",
     )
     .unwrap();
     s = time_re.replace_all(&s, " ").to_string();
+    let hhmm_re = Regex::new(r"(?i)\b\d{1,2}:\d{2}\s*(?:am|pm|a\.m\.|p\.m\.)?\b").unwrap();
+    s = hhmm_re.replace_all(&s, " ").to_string();
 
     // Remove weekday names
     let day_re = Regex::new(
@@ -470,5 +504,16 @@ mod tests {
         assert_eq!(resp.blocks[2].day_of_week, 2);
         assert_eq!(resp.blocks[3].day_of_week, 4);
         assert_eq!(resp.blocks[4].block_type, "laboratorio");
+    }
+
+    #[test]
+    fn extracts_dashless_ocr_time_pair_and_cleans_title() {
+        let raw = "11:00 13:00 Fisica Mecanica Salon 205";
+        let pair = extract_time_pair(raw).unwrap();
+        assert_eq!(pair, ("11:00".into(), "13:00".into()));
+        let (code, room, prof) = extract_room_and_code(raw);
+        let title = clean_class_title(raw, &code, &room, &prof);
+        assert_eq!(title, "Fisica Mecanica");
+        assert_eq!(room, "Salon 205");
     }
 }
