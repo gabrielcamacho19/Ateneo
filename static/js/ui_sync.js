@@ -5,69 +5,94 @@ import { esc, showToast, state } from './state.js';
 export function renderSyncView(container, app) {
   const prefs = state.notifPrefs;
   const sync = state.syncInfo;
+  const net = state.networkInfo;
   const notifPerm = typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
 
   container.innerHTML = `
     <div class="page-header">
       <div class="page-header-left">
-        <span class="page-kicker">Sincronización Nativa · Escritorio, iOS y Android · Notificaciones Inteligentes</span>
-        <h1>Calendario en todos tus dispositivos y alertas</h1>
+        <span class="page-kicker">Sincronización Nativa · Escritorio, iOS y Android · Red Wi-Fi LAN · Respaldo Total</span>
+        <h1>Calendario, dispositivos y alertas</h1>
       </div>
       <div class="page-actions">
-        <button class="btn" id="btn-test-notif" type="button">Probar notificación ahora</button>
+        <button class="btn" id="btn-test-notif" type="button">Probar notificación</button>
+        <label class="btn" style="cursor:pointer">
+          Restaurar respaldo JSON
+          <input type="file" id="input-restore-backup" class="hidden" accept=".json,application/json">
+        </label>
         <a class="btn btn-primary" href="/api/backup/export" download>Exportar respaldo JSON</a>
       </div>
     </div>
 
     <div class="today-grid">
-      <!-- Left: Multi-platform Native Calendar Sync -->
-      <section class="surface stack-md">
-        <div>
-          <h2>Sincronización con calendario nativo</h2>
-          <p class="text-sm muted">Tu horario semanal, tus parciales dictados por voz y tus entregas se mantienen sincronizados en tiempo real vía estándar RFC 5545.</p>
-        </div>
+      <!-- Left: Multi-platform Native Calendar Sync + Wi-Fi LAN Access -->
+      <div class="stack-md">
+        <section class="surface stack-md">
+          <div>
+            <h2>Sincronización con tu calendario</h2>
+            <p class="text-sm muted">Tu horario semanal, tus parciales dictados por voz y tus entregas se sincronizan al instante con Apple Calendar, Google Calendar y Outlook.</p>
+          </div>
 
-        ${
-          sync
-            ? `
-          <div class="row-gap" style="align-items:center;padding:16px;border-radius:12px;background:var(--bg-elevated);border:1px solid var(--border)">
-            ${sync.qr_svg ? `<div class="qr-frame">${sync.qr_svg}</div>` : ''}
-            <div class="stack-sm" style="flex:1;min-width:200px">
-              <h3>Escanea para suscribir tu celular</h3>
-              <p class="text-xs muted">Escanea este código QR con tu iPhone o Android para agregar tu feed académico en vivo a Apple Calendar o Google Calendar.</p>
-              <div class="row-gap" style="margin-top:4px">
-                <a class="btn btn-sm btn-primary" href="${esc(sync.schedule_download_url)}" download>Descargar horario completo (.ics)</a>
-                <a class="btn btn-sm" href="${esc(sync.webcal_url)}">Suscribir en Apple / Mac</a>
+          ${
+            sync
+              ? `
+            <div class="row-gap" style="align-items:center;padding:16px;border-radius:12px;background:var(--bg-elevated);border:1px solid var(--border)">
+              ${sync.qr_svg ? `<div class="qr-frame">${sync.qr_svg}</div>` : ''}
+              <div class="stack-sm" style="flex:1;min-width:200px">
+                <h3>Escanea para suscribir tu celular</h3>
+                <p class="text-xs muted">Escanea este código QR con tu iPhone o Android para agregar tu feed académico en vivo a Apple Calendar o Google Calendar.</p>
+                <div class="row-gap" style="margin-top:4px">
+                  <a class="btn btn-sm btn-primary" href="${esc(sync.schedule_download_url)}" download>Descargar horario (.ics)</a>
+                  <a class="btn btn-sm" href="${esc(sync.webcal_url)}">Suscribir en Apple / Mac</a>
+                </div>
               </div>
             </div>
-          </div>
 
-          <div class="field">
-            <label for="feed-url-input">URL de suscripción en vivo (Apple Calendar / Google Calendar / Outlook)</label>
-            <div class="row-gap">
-              <input class="input mono text-xs" id="feed-url-input" readonly value="${esc(sync.https_feed_url)}" style="flex:1">
-              <button class="btn btn-sm" id="btn-copy-feed" type="button">Copiar enlace</button>
+            <div class="field">
+              <label for="feed-url-input">URL de suscripción en vivo (Apple / Google / Outlook)</label>
+              <div class="row-gap">
+                <input class="input mono text-xs" id="feed-url-input" readonly value="${esc(sync.https_feed_url)}" style="flex:1">
+                <button class="btn btn-sm" id="btn-copy-feed" type="button">Copiar enlace</button>
+              </div>
             </div>
-          </div>
 
-          <div class="stack-sm text-sm">
-            <div style="padding:11px 13px;border:1px solid var(--border);border-radius:10px">
-              <strong>iPhone / iPad / macOS (Apple Calendar)</strong>
-              <p class="text-xs muted" style="margin-top:3px">Pulsa <em>Suscribir en Apple / Mac</em> o copia la URL en Calendario → Añadir calendario de suscripción. Cada nuevo parcial por voz se sincronizará solo.</p>
+            <div class="stack-sm text-sm">
+              <div style="padding:11px 13px;border:1px solid var(--border);border-radius:10px">
+                <strong>iPhone / iPad / macOS (Apple Calendar)</strong>
+                <p class="text-xs muted" style="margin-top:3px">Pulsa <em>Suscribir en Apple / Mac</em> o copia la URL en Calendario → Añadir calendario de suscripción.</p>
+              </div>
+              <div style="padding:11px 13px;border:1px solid var(--border);border-radius:10px">
+                <strong>Android / Google Calendar & Windows / Outlook</strong>
+                <p class="text-xs muted" style="margin-top:3px">Descarga el <code>.ics</code> o agrega el enlace en <em>Otros calendarios → Desde URL</em>.</p>
+              </div>
             </div>
-            <div style="padding:11px 13px;border:1px solid var(--border);border-radius:10px">
-              <strong>Android / Google Calendar</strong>
-              <p class="text-xs muted" style="margin-top:3px">Usa el botón directo de Google Calendar en cada evento por voz, o en Google Calendar Web añade <em>Otros calendarios → Desde URL</em> con el enlace superior.</p>
+          `
+              : `<p class="muted">Cargando enlaces de sincronización…</p>`
+          }
+        </section>
+
+        ${
+          net
+            ? `
+          <section class="surface stack-md">
+            <div>
+              <span class="tag tag-sage">Red local Wi-Fi (LAN)</span>
+              <h3 style="margin-top:5px">Conecta tu celular o amigos en el mismo Wi-Fi</h3>
+              <p class="text-xs muted">Al iniciar Ateneo con <code class="mono">ateneo --host 0.0.0.0</code>, cualquier dispositivo en tu red puede abrir esta URL y unirse a tu Sala de Estudio en vivo.</p>
             </div>
-            <div style="padding:11px 13px;border:1px solid var(--border);border-radius:10px">
-              <strong>Windows / Outlook / Thunderbird</strong>
-              <p class="text-xs muted" style="margin-top:3px">Descarga el archivo <code>.ics</code> y haz doble clic, o suscríbete por URL en Outlook → Agregar calendario → Suscribirse desde la web.</p>
+            <div class="row-gap" style="align-items:center">
+              ${net.lan_qr_svg ? `<div class="qr-frame">${net.lan_qr_svg}</div>` : ''}
+              <div class="stack-sm" style="flex:1;min-width:190px">
+                <div class="text-xs muted">Dirección LAN detectada:</div>
+                <strong class="mono">${esc(net.lan_url || net.base_url)}</strong>
+                <button class="btn btn-xs" id="btn-copy-lan" type="button" style="align-self:flex-start">Copiar URL Wi-Fi</button>
+              </div>
             </div>
-          </div>
+          </section>
         `
-            : `<p class="muted">Cargando enlaces de sincronización…</p>`
+            : ''
         }
-      </section>
+      </div>
 
       <!-- Right: Notification Preferences -->
       <section class="surface stack-md">
@@ -152,6 +177,28 @@ export function renderSyncView(container, app) {
       showToast('URL de suscripción copiada', 'success');
     } catch {
       showToast('Selecciona y copia el enlace manualmente');
+    }
+  });
+
+  container.querySelector('#btn-copy-lan')?.addEventListener('click', async () => {
+    await navigator.clipboard.writeText(net?.lan_url || net?.base_url || '').catch(() => {});
+    showToast('URL Wi-Fi copiada', 'success');
+  });
+
+  container.querySelector('#input-restore-backup')?.addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const summary = await api.importBackup(parsed);
+      showToast(
+        `Respaldo restaurado: ${summary.courses} materias, ${summary.schedule_blocks} bloques, ${summary.friends} amigos`,
+        'success'
+      );
+      await app.refreshAll();
+    } catch (err) {
+      showToast(`No se pudo restaurar el respaldo: ${err.message}`, 'error');
     }
   });
 
