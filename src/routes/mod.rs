@@ -1,3 +1,8 @@
+mod auth_routes;
+mod catalog_routes;
+mod gamification_routes;
+mod social_routes;
+
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -34,14 +39,17 @@ use crate::calendar::{
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    BulkImportScheduleRequest, CreateCourseRequest, CreateEventRequest, CreateFlashcardRequest,
-    CreateGradeItemRequest, CreateScheduleBlockRequest, CreateSemesterRequest,
-    CreateStudySessionRequest, CreateTaskRequest, NotificationItem, ReviewFlashcardRequest,
-    UpdateCourseRequest, UpdateEventRequest, UpdateGradeItemRequest,
+    BulkImportScheduleRequest, ClearScheduleResponse, CreateCourseRequest, CreateEventRequest,
+    CreateFlashcardRequest, CreateGradeItemRequest, CreateScheduleBlockRequest,
+    CreateSemesterRequest, CreateStudySessionRequest, CreateTaskRequest, DuplicateSemesterRequest,
+    NotificationItem, RecordActivityRequest, ReviewFlashcardRequest, SemesterSummary,
+    SocialRealtimeEvent, UpdateCourseRequest, UpdateEventRequest, UpdateGradeItemRequest,
     UpdateNotificationPrefsRequest, UpdateTaskRequest, UpsertNoteRequest, VoiceParseRequest,
 };
 use crate::nlp::{parse_spanish_voice_event, NlpContext};
+use crate::schedule_parser::image_ocr::windows_native_ocr_available;
 use crate::schedule_parser::{parse_raw_schedule_text, parse_uploaded_schedule};
+use auth_routes::ScopedDb;
 
 #[derive(RustEmbed)]
 #[folder = "static/"]
@@ -51,6 +59,7 @@ struct EmbeddedStatic;
 pub struct AppState {
     pub db: Database,
     pub notif_tx: broadcast::Sender<NotificationItem>,
+    pub social_tx: broadcast::Sender<SocialRealtimeEvent>,
     pub data_dir: PathBuf,
     pub static_dir: PathBuf,
 }
@@ -105,17 +114,40 @@ pub fn build_router(state: AppState) -> Router {
 
     let api = Router::new()
         .route("/health", get(health_check))
+        // Authentication & Public Schedule Share
+        .route("/auth/me", get(auth_routes::auth_me))
+        .route("/auth/register", post(auth_routes::auth_register))
+        .route("/auth/login", post(auth_routes::auth_login))
+        .route("/auth/logout", post(auth_routes::auth_logout))
+        .route("/auth/change-password", post(auth_routes::auth_change_password))
+        .route("/auth/users/search", get(auth_routes::search_users))
+        .route("/public/schedule/{code}", get(auth_routes::get_public_schedule))
         .route("/dashboard", get(get_dashboard))
+        .route("/analytics", get(social_routes::get_analytics))
+        .route("/network/info", get(social_routes::get_network_info))
         .route("/demo/seed", post(seed_demo))
         .route("/backup/export", get(export_backup))
-        // Semesters
+        .route(
+            "/backup/import",
+            post(social_routes::import_backup).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
+        )
+        // Semesters (full CRUD + summary + duplicate + per-semester schedule)
         .route("/semesters", get(list_semesters).post(create_semester))
+        .route("/semesters/summary", get(list_semester_summaries))
+        .route("/semesters/{id}", delete(delete_semester))
         .route("/semesters/{id}/activate", post(activate_semester))
+        .route("/semesters/{id}/duplicate", post(duplicate_semester))
+        .route("/semesters/{id}/schedule", get(list_semester_schedule))
         // Courses
         .route("/courses", get(list_courses).post(create_course))
         .route("/courses/{id}", patch(update_course).delete(delete_course))
         // Schedule & Smart Importer
-        .route("/schedule", get(list_schedule).post(create_schedule_block))
+        .route(
+            "/schedule",
+            get(list_schedule)
+                .post(create_schedule_block)
+                .delete(clear_schedule),
+        )
         .route(
             "/schedule/{id}",
             axum::routing::put(update_schedule_block).delete(delete_schedule_block),
@@ -164,7 +196,114 @@ pub fn build_router(state: AppState) -> Router {
             "/notifications/prefs",
             get(get_notification_prefs).patch(update_notification_prefs),
         )
-        .route("/notifications/stream", get(notifications_sse));
+        .route("/notifications/stream", get(notifications_sse))
+        // University Course Catalog (Pontificia Universidad Javeriana)
+        .route("/catalog", get(catalog_routes::search_catalog))
+        .route("/catalog/meta", get(catalog_routes::get_catalog_meta))
+        .route("/catalog/enroll", post(catalog_routes::enroll_catalog_course))
+        .route("/catalog/enroll-batch", post(catalog_routes::enroll_catalog_batch))
+        // Social: Profile, Friends, Schedule Matching, Meetups, Groups, Live Study Rooms & Packs
+        .route("/social/overview", get(social_routes::get_social_overview))
+        .route(
+            "/social/profile",
+            get(social_routes::get_profile).patch(social_routes::update_profile),
+        )
+        .route("/social/share-card", get(social_routes::get_share_card))
+        .route(
+            "/social/friends",
+            get(social_routes::list_friends).post(social_routes::create_friend),
+        )
+        .route(
+            "/social/friends/import-token",
+            post(social_routes::import_friend_token),
+        )
+        .route(
+            "/social/friends/connect-user",
+            post(social_routes::connect_user_friend),
+        )
+        .route(
+            "/social/friends/{id}",
+            patch(social_routes::update_friend).delete(social_routes::delete_friend),
+        )
+        .route(
+            "/social/friends/{id}/import-schedule-text",
+            post(social_routes::import_friend_schedule_text),
+        )
+        .route(
+            "/social/friends/{id}/import-schedule-upload",
+            post(social_routes::import_friend_schedule_upload)
+                .layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
+        )
+        .route("/social/friends/{id}/nudge", post(social_routes::nudge_friend))
+        .route(
+            "/social/circles",
+            get(social_routes::list_friend_circles).post(social_routes::create_friend_circle),
+        )
+        .route(
+            "/social/circles/{id}",
+            patch(social_routes::update_friend_circle).delete(social_routes::delete_friend_circle),
+        )
+        .route(
+            "/social/assignments",
+            get(social_routes::list_friend_assignments).post(social_routes::create_friend_assignment),
+        )
+        .route(
+            "/social/assignments/{id}/respond",
+            patch(social_routes::respond_friend_assignment),
+        )
+        .route(
+            "/social/assignments/{id}",
+            delete(social_routes::delete_friend_assignment),
+        )
+        .route("/social/match", post(social_routes::match_schedules))
+        .route("/social/meetup", post(social_routes::schedule_meetup))
+        .route(
+            "/social/groups",
+            get(social_routes::list_study_groups).post(social_routes::create_study_group),
+        )
+        .route("/social/groups/{id}", delete(social_routes::delete_study_group))
+        .route(
+            "/social/groups/{id}/deliverables",
+            post(social_routes::create_group_deliverable),
+        )
+        .route(
+            "/social/deliverables/{id}",
+            patch(social_routes::update_group_deliverable)
+                .delete(social_routes::delete_group_deliverable),
+        )
+        .route(
+            "/social/rooms",
+            get(social_routes::list_study_rooms).post(social_routes::create_study_room),
+        )
+        .route(
+            "/social/rooms/{id}",
+            get(social_routes::get_study_room).delete(social_routes::delete_study_room),
+        )
+        .route("/social/rooms/{id}/join", post(social_routes::join_study_room))
+        .route("/social/rooms/{id}/timer", post(social_routes::control_room_timer))
+        .route(
+            "/social/rooms/{id}/messages",
+            post(social_routes::post_room_message),
+        )
+        .route("/social/rooms/{id}/goals", post(social_routes::add_room_goal))
+        .route("/social/goals/{id}", patch(social_routes::toggle_room_goal))
+        .route("/social/stream", get(social_routes::social_sse))
+        .route("/social/packs/export", post(social_routes::export_study_pack))
+        .route("/social/packs/import", post(social_routes::import_study_pack))
+        // Gamification: Streaks, Coins, Quests, Shop, Lofi Pet, Achievements, Arcade & Wrapped
+        .route("/gamification/overview", get(gamification_routes::get_overview))
+        .route("/gamification/checkin", post(gamification_routes::daily_checkin))
+        .route("/gamification/quests/{id}/claim", post(gamification_routes::claim_quest))
+        .route("/gamification/shop/buy", post(gamification_routes::buy_shop_item))
+        .route("/gamification/equip", post(gamification_routes::equip_item))
+        .route("/gamification/streak-freeze", post(gamification_routes::streak_freeze))
+        .route("/gamification/minigames/finish", post(gamification_routes::finish_minigame))
+        .route("/gamification/activity", post(gamification_routes::record_activity))
+        .route(
+            "/gamification/squad-challenge/claim",
+            post(gamification_routes::claim_squad_challenge),
+        )
+        .route("/gamification/wrapped", get(gamification_routes::get_weekly_wrapped));
 
     Router::new()
         .nest("/api", api)
@@ -180,7 +319,7 @@ pub fn build_router(state: AppState) -> Router {
 // Helpers
 // -----------------------------------------------------------------------------
 
-fn infer_base_url(headers: &HeaderMap) -> String {
+pub(super) fn infer_base_url(headers: &HeaderMap) -> String {
     let proto = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
@@ -216,11 +355,19 @@ fn ics_response(filename: &str, body: String, inline: bool) -> Response {
 // -----------------------------------------------------------------------------
 
 async fn health_check() -> Json<serde_json::Value> {
-    let ocr_available = std::process::Command::new("tesseract")
+    let ocr_tesseract = std::process::Command::new("tesseract")
         .arg("--version")
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
+    let ocr_windows = windows_native_ocr_available();
+    let ocr_engine = if ocr_tesseract {
+        "tesseract_local"
+    } else if ocr_windows {
+        "windows_native_ocr_local"
+    } else {
+        "none"
+    };
     let pdf_available = std::process::Command::new("pdftotext")
         .arg("-v")
         .output()
@@ -231,27 +378,36 @@ async fn health_check() -> Json<serde_json::Value> {
         "service": "ateneo",
         "version": env!("CARGO_PKG_VERSION"),
         "capabilities": {
-            "ocr_tesseract": ocr_available,
+            "ocr_tesseract": ocr_tesseract,
+            "ocr_windows_native": ocr_windows,
+            "ocr_available": ocr_tesseract || ocr_windows,
+            "ocr_engine": ocr_engine,
+            "ocr_uses_ai_tokens": false,
             "pdf_poppler": pdf_available,
             "spreadsheet_excel_csv": true,
             "icalendar_rfc5545": true,
             "spanish_nlp": true,
-            "sse_notifications": true
+            "sse_notifications": true,
+            "social_friends_rooms": true,
+            "academic_analytics": true,
+            "backup_restore": true,
+            "puj_course_catalog": true,
+            "local_accounts_auth": true
         }
     }))
 }
 
-async fn get_dashboard(State(st): State<AppState>) -> AppResult<Json<crate::models::DashboardSnapshot>> {
-    Ok(Json(st.db.get_dashboard_snapshot()?))
+async fn get_dashboard(ScopedDb(db): ScopedDb) -> AppResult<Json<crate::models::DashboardSnapshot>> {
+    Ok(Json(db.get_dashboard_snapshot()?))
 }
 
-async fn seed_demo(State(st): State<AppState>) -> AppResult<Json<serde_json::Value>> {
-    st.db.seed_demo_semester()?;
+async fn seed_demo(ScopedDb(db): ScopedDb) -> AppResult<Json<serde_json::Value>> {
+    db.seed_demo_semester()?;
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn export_backup(State(st): State<AppState>) -> AppResult<Response> {
-    let payload = st.db.export_full_backup()?;
+async fn export_backup(ScopedDb(db): ScopedDb) -> AppResult<Response> {
+    let payload = db.export_full_backup()?;
     let json_str = serde_json::to_string_pretty(&payload)
         .map_err(|e| AppError::Internal(format!("Error serializando respaldo: {e}")))?;
     Ok((
@@ -269,75 +425,117 @@ async fn export_backup(State(st): State<AppState>) -> AppResult<Response> {
 }
 
 // Semesters
-async fn list_semesters(State(st): State<AppState>) -> AppResult<Json<Vec<crate::models::Semester>>> {
-    Ok(Json(st.db.list_semesters()?))
+async fn list_semesters(ScopedDb(db): ScopedDb) -> AppResult<Json<Vec<crate::models::Semester>>> {
+    Ok(Json(db.list_semesters()?))
+}
+
+async fn list_semester_summaries(ScopedDb(db): ScopedDb) -> AppResult<Json<Vec<SemesterSummary>>> {
+    Ok(Json(db.list_semester_summaries()?))
 }
 
 async fn create_semester(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     Json(req): Json<CreateSemesterRequest>,
 ) -> AppResult<(StatusCode, Json<crate::models::Semester>)> {
-    Ok((StatusCode::CREATED, Json(st.db.create_semester(req)?)))
+    Ok((StatusCode::CREATED, Json(db.create_semester(req)?)))
 }
 
 async fn activate_semester(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     Path(id): Path<String>,
 ) -> AppResult<Json<crate::models::Semester>> {
-    Ok(Json(st.db.activate_semester(&id)?))
+    Ok(Json(db.activate_semester(&id)?))
+}
+
+async fn delete_semester(
+    ScopedDb(db): ScopedDb,
+    Path(id): Path<String>,
+) -> AppResult<Json<crate::models::Semester>> {
+    Ok(Json(db.delete_semester(&id)?))
+}
+
+async fn duplicate_semester(
+    ScopedDb(db): ScopedDb,
+    Path(id): Path<String>,
+    Json(req): Json<DuplicateSemesterRequest>,
+) -> AppResult<(StatusCode, Json<crate::models::Semester>)> {
+    Ok((StatusCode::CREATED, Json(db.duplicate_semester(&id, req)?)))
+}
+
+async fn list_semester_schedule(
+    ScopedDb(db): ScopedDb,
+    Path(id): Path<String>,
+) -> AppResult<Json<Vec<crate::models::ScheduleBlock>>> {
+    Ok(Json(db.list_schedule_blocks(Some(&id))?))
 }
 
 // Courses
-async fn list_courses(State(st): State<AppState>) -> AppResult<Json<Vec<crate::models::Course>>> {
-    Ok(Json(st.db.list_courses(None)?))
+async fn list_courses(ScopedDb(db): ScopedDb) -> AppResult<Json<Vec<crate::models::Course>>> {
+    Ok(Json(db.list_courses(None)?))
 }
 
 async fn create_course(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     Json(req): Json<CreateCourseRequest>,
 ) -> AppResult<(StatusCode, Json<crate::models::Course>)> {
-    Ok((StatusCode::CREATED, Json(st.db.create_course(req)?)))
+    Ok((StatusCode::CREATED, Json(db.create_course(req)?)))
 }
 
 async fn update_course(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     Path(id): Path<String>,
     Json(req): Json<UpdateCourseRequest>,
 ) -> AppResult<Json<crate::models::Course>> {
-    Ok(Json(st.db.update_course(&id, req)?))
+    Ok(Json(db.update_course(&id, req)?))
 }
 
-async fn delete_course(State(st): State<AppState>, Path(id): Path<String>) -> AppResult<StatusCode> {
-    st.db.delete_course(&id)?;
+async fn delete_course(ScopedDb(db): ScopedDb, Path(id): Path<String>) -> AppResult<StatusCode> {
+    db.delete_course(&id)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 // Schedule Blocks
-async fn list_schedule(State(st): State<AppState>) -> AppResult<Json<Vec<crate::models::ScheduleBlock>>> {
-    Ok(Json(st.db.list_schedule_blocks(None)?))
+async fn list_schedule(ScopedDb(db): ScopedDb) -> AppResult<Json<Vec<crate::models::ScheduleBlock>>> {
+    Ok(Json(db.list_schedule_blocks(None)?))
 }
 
 async fn create_schedule_block(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     Json(req): Json<CreateScheduleBlockRequest>,
 ) -> AppResult<(StatusCode, Json<crate::models::ScheduleBlock>)> {
-    Ok((StatusCode::CREATED, Json(st.db.create_schedule_block(req)?)))
+    Ok((StatusCode::CREATED, Json(db.create_schedule_block(req)?)))
 }
 
 async fn update_schedule_block(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     Path(id): Path<String>,
     Json(req): Json<CreateScheduleBlockRequest>,
 ) -> AppResult<Json<crate::models::ScheduleBlock>> {
-    Ok(Json(st.db.update_schedule_block(&id, req)?))
+    Ok(Json(db.update_schedule_block(&id, req)?))
 }
 
 async fn delete_schedule_block(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     Path(id): Path<String>,
 ) -> AppResult<StatusCode> {
-    st.db.delete_schedule_block(&id)?;
+    db.delete_schedule_block(&id)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ClearScheduleQuery {
+    semester_id: Option<String>,
+    include_courses: Option<bool>,
+}
+
+async fn clear_schedule(
+    ScopedDb(db): ScopedDb,
+    Query(q): Query<ClearScheduleQuery>,
+) -> AppResult<Json<ClearScheduleResponse>> {
+    Ok(Json(db.clear_semester_schedule(
+        q.semester_id.as_deref(),
+        q.include_courses.unwrap_or(false),
+    )?))
 }
 
 #[derive(Deserialize)]
@@ -394,22 +592,22 @@ async fn parse_schedule_upload(
 }
 
 async fn import_schedule_bulk(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     Json(req): Json<BulkImportScheduleRequest>,
 ) -> AppResult<Json<Vec<crate::models::ScheduleBlock>>> {
-    Ok(Json(st.db.bulk_import_schedule(req)?))
+    Ok(Json(db.bulk_import_schedule(req)?))
 }
 
 // Voice & Events
 async fn parse_voice_event(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     headers: HeaderMap,
     Json(req): Json<VoiceParseRequest>,
 ) -> AppResult<Json<crate::models::VoiceParseResult>> {
     if req.transcript.trim().is_empty() {
         return Err(AppError::BadRequest("La transcripción de voz está vacía".into()));
     }
-    let prefs = st.db.get_notification_prefs()?;
+    let prefs = db.get_notification_prefs()?;
     let tz_str = req.timezone.unwrap_or_else(|| prefs.timezone.clone());
     let tz: Tz = tz_str.parse().unwrap_or(chrono_tz::America::Bogota);
     let reference_date = req
@@ -418,7 +616,7 @@ async fn parse_voice_event(
         .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
         .unwrap_or_else(|| Utc::now().with_timezone(&tz).date_naive());
 
-    let courses = st.db.list_courses(None)?;
+    let courses = db.list_courses(None)?;
     let ctx = NlpContext {
         reference_date,
         courses: &courses,
@@ -432,8 +630,7 @@ async fn parse_voice_event(
         qr_svg: None,
     };
     let mut parsed = parse_spanish_voice_event(&req.transcript, &ctx, vec![], placeholder_links);
-    parsed.conflicts = st
-        .db
+    parsed.conflicts = db
         .detect_conflicts(&parsed.event_date, &parsed.start_time, &parsed.end_time)?;
 
     let base_url = infer_base_url(&headers);
@@ -466,6 +663,7 @@ struct AudioUploadResponse {
 
 async fn upload_voice_audio(
     State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> AppResult<Json<AudioUploadResponse>> {
@@ -516,9 +714,9 @@ async fn upload_voice_audio(
     let mut parsed = None;
 
     if let Some(ref tr) = transcript {
-        let prefs = st.db.get_notification_prefs()?;
+        let prefs = db.get_notification_prefs()?;
         let tz: Tz = prefs.timezone.parse().unwrap_or(chrono_tz::America::Bogota);
-        let courses = st.db.list_courses(None)?;
+        let courses = db.list_courses(None)?;
         let ctx = NlpContext {
             reference_date: Utc::now().with_timezone(&tz).date_naive(),
             courses: &courses,
@@ -531,7 +729,7 @@ async fn upload_voice_audio(
             qr_svg: None,
         };
         let mut p = parse_spanish_voice_event(tr, &ctx, vec![], placeholder);
-        p.conflicts = st.db.detect_conflicts(&p.event_date, &p.start_time, &p.end_time)?;
+        p.conflicts = db.detect_conflicts(&p.event_date, &p.start_time, &p.end_time)?;
         let base_url = infer_base_url(&headers);
         p.calendar_links = build_event_sync_links(
             &base_url,
@@ -565,24 +763,24 @@ async fn upload_voice_audio(
 }
 
 async fn list_voice_captures(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
 ) -> AppResult<Json<Vec<crate::models::VoiceCapture>>> {
-    Ok(Json(st.db.list_voice_captures()?))
+    Ok(Json(db.list_voice_captures()?))
 }
 
-async fn list_events(State(st): State<AppState>) -> AppResult<Json<Vec<crate::models::AcademicEvent>>> {
-    Ok(Json(st.db.list_events(None)?))
+async fn list_events(ScopedDb(db): ScopedDb) -> AppResult<Json<Vec<crate::models::AcademicEvent>>> {
+    Ok(Json(db.list_events(None)?))
 }
 
 async fn create_event(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     headers: HeaderMap,
     Json(req): Json<CreateEventRequest>,
 ) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
     let transcript = req.original_transcript.clone();
     let audio_url = req.audio_url.clone();
     let source = req.source.clone().unwrap_or_else(|| "manual".into());
-    let ev = st.db.create_event(req)?;
+    let ev = db.create_event(req)?;
 
     if source == "voice" {
         if let Some(ref tr) = transcript {
@@ -590,7 +788,7 @@ async fn create_event(
                 "{} · {} · {}–{}",
                 ev.title, ev.event_date, ev.start_time, ev.end_time
             );
-            let _ = st.db.record_voice_capture(
+            let _ = db.record_voice_capture(
                 tr,
                 None,
                 audio_url,
@@ -602,7 +800,7 @@ async fn create_event(
         }
     }
 
-    let prefs = st.db.get_notification_prefs()?;
+    let prefs = db.get_notification_prefs()?;
     let base_url = infer_base_url(&headers);
     let links = build_event_sync_links(
         &base_url,
@@ -627,25 +825,25 @@ async fn create_event(
 }
 
 async fn update_event(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     Path(id): Path<String>,
     Json(req): Json<UpdateEventRequest>,
 ) -> AppResult<Json<crate::models::AcademicEvent>> {
-    Ok(Json(st.db.update_event(&id, req)?))
+    Ok(Json(db.update_event(&id, req)?))
 }
 
-async fn delete_event(State(st): State<AppState>, Path(id): Path<String>) -> AppResult<StatusCode> {
-    st.db.delete_event(&id)?;
+async fn delete_event(ScopedDb(db): ScopedDb, Path(id): Path<String>) -> AppResult<StatusCode> {
+    db.delete_event(&id)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn get_event_sync_links(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> AppResult<Json<crate::models::CalendarSyncLinks>> {
-    let ev = st.db.get_event(&id)?;
-    let prefs = st.db.get_notification_prefs()?;
+    let ev = db.get_event(&id)?;
+    let prefs = db.get_notification_prefs()?;
     let base_url = infer_base_url(&headers);
     Ok(Json(build_event_sync_links(
         &base_url,
@@ -662,23 +860,23 @@ async fn get_event_sync_links(
 }
 
 // Native Calendar Feeds (.ics / webcal / QR)
-async fn download_schedule_ics(State(st): State<AppState>) -> AppResult<Response> {
-    let sem = st.db.get_active_semester()?;
-    let prefs = st.db.get_notification_prefs()?;
-    let blocks = st.db.list_schedule_blocks(Some(&sem.id))?;
-    let events = st.db.list_events(Some(&sem.id))?;
-    let tasks = st.db.list_tasks(Some(&sem.id))?;
+async fn download_schedule_ics(ScopedDb(db): ScopedDb) -> AppResult<Response> {
+    let sem = db.get_active_semester()?;
+    let prefs = db.get_notification_prefs()?;
+    let blocks = db.list_schedule_blocks(Some(&sem.id))?;
+    let events = db.list_events(Some(&sem.id))?;
+    let tasks = db.list_tasks(Some(&sem.id))?;
     let ics = generate_full_calendar_ics(&sem, &blocks, &events, &tasks, &prefs.timezone);
     Ok(ics_response("ateneo-horario-completo.ics", ics, false))
 }
 
 async fn download_event_ics(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     Path(id_ics): Path<String>,
 ) -> AppResult<Response> {
     let id = id_ics.strip_suffix(".ics").unwrap_or(&id_ics);
-    let ev = st.db.get_event(id)?;
-    let prefs = st.db.get_notification_prefs()?;
+    let ev = db.get_event(id)?;
+    let prefs = db.get_notification_prefs()?;
     let ics = generate_event_ics(&ev, &prefs.timezone);
     let fname = format!("ateneo-evento-{id}.ics");
     Ok(ics_response(&fname, ics, false))
@@ -759,123 +957,150 @@ async fn get_calendar_sync_info(
 
 // Grades
 async fn get_grades_overview(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
 ) -> AppResult<Json<crate::models::AcademicOverviewGrades>> {
-    Ok(Json(st.db.get_academic_grades_overview()?))
+    Ok(Json(db.get_academic_grades_overview()?))
 }
 
 async fn create_grade_item(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     Json(req): Json<CreateGradeItemRequest>,
 ) -> AppResult<(StatusCode, Json<crate::models::GradeItem>)> {
-    Ok((StatusCode::CREATED, Json(st.db.create_grade_item(req)?)))
+    Ok((StatusCode::CREATED, Json(db.create_grade_item(req)?)))
 }
 
 async fn update_grade_item(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     Path(id): Path<String>,
     Json(req): Json<UpdateGradeItemRequest>,
 ) -> AppResult<Json<crate::models::GradeItem>> {
-    Ok(Json(st.db.update_grade_item(&id, req)?))
+    Ok(Json(db.update_grade_item(&id, req)?))
 }
 
 async fn delete_grade_item(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     Path(id): Path<String>,
 ) -> AppResult<StatusCode> {
-    st.db.delete_grade_item(&id)?;
+    db.delete_grade_item(&id)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 // Tasks
-async fn list_tasks(State(st): State<AppState>) -> AppResult<Json<Vec<crate::models::AcademicTask>>> {
-    Ok(Json(st.db.list_tasks(None)?))
+async fn list_tasks(ScopedDb(db): ScopedDb) -> AppResult<Json<Vec<crate::models::AcademicTask>>> {
+    Ok(Json(db.list_tasks(None)?))
 }
 
 async fn create_task(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     Json(req): Json<CreateTaskRequest>,
 ) -> AppResult<(StatusCode, Json<crate::models::AcademicTask>)> {
-    Ok((StatusCode::CREATED, Json(st.db.create_task(req)?)))
+    Ok((StatusCode::CREATED, Json(db.create_task(req)?)))
 }
 
 async fn update_task(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     Path(id): Path<String>,
     Json(req): Json<UpdateTaskRequest>,
 ) -> AppResult<Json<crate::models::AcademicTask>> {
-    Ok(Json(st.db.update_task(&id, req)?))
+    let was_done = db
+        .list_tasks(None)
+        .ok()
+        .and_then(|list| list.into_iter().find(|t| t.id == id))
+        .map(|t| t.status == "done")
+        .unwrap_or(false);
+    let updated = db.update_task(&id, req)?;
+    if !was_done && updated.status == "done" {
+        let _ = db.record_academic_activity(RecordActivityRequest {
+            action: "task".into(),
+            minutes: None,
+            double_reward: Some(false),
+        });
+    }
+    Ok(Json(updated))
 }
 
-async fn delete_task(State(st): State<AppState>, Path(id): Path<String>) -> AppResult<StatusCode> {
-    st.db.delete_task(&id)?;
+async fn delete_task(ScopedDb(db): ScopedDb, Path(id): Path<String>) -> AppResult<StatusCode> {
+    db.delete_task(&id)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 // Study sessions, Notes & Flashcards
 async fn list_study_sessions(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
 ) -> AppResult<Json<Vec<crate::models::StudySession>>> {
-    Ok(Json(st.db.list_study_sessions()?))
+    Ok(Json(db.list_study_sessions()?))
 }
 
 async fn create_study_session(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     Json(req): Json<CreateStudySessionRequest>,
 ) -> AppResult<(StatusCode, Json<crate::models::StudySession>)> {
-    Ok((StatusCode::CREATED, Json(st.db.create_study_session(req)?)))
+    let mins = req.duration_minutes;
+    let sess = db.create_study_session(req)?;
+    let _ = db.record_academic_activity(RecordActivityRequest {
+        action: "pomodoro".into(),
+        minutes: Some(mins),
+        double_reward: Some(false),
+    });
+    Ok((StatusCode::CREATED, Json(sess)))
 }
 
-async fn list_notes(State(st): State<AppState>) -> AppResult<Json<Vec<crate::models::StudyNote>>> {
-    Ok(Json(st.db.list_notes()?))
+async fn list_notes(ScopedDb(db): ScopedDb) -> AppResult<Json<Vec<crate::models::StudyNote>>> {
+    Ok(Json(db.list_notes()?))
 }
 
 async fn upsert_note(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     Json(req): Json<UpsertNoteRequest>,
 ) -> AppResult<Json<crate::models::StudyNote>> {
-    Ok(Json(st.db.upsert_note(req)?))
+    Ok(Json(db.upsert_note(req)?))
 }
 
-async fn delete_note(State(st): State<AppState>, Path(id): Path<String>) -> AppResult<StatusCode> {
-    st.db.delete_note(&id)?;
+async fn delete_note(ScopedDb(db): ScopedDb, Path(id): Path<String>) -> AppResult<StatusCode> {
+    db.delete_note(&id)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_flashcards(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
 ) -> AppResult<Json<Vec<crate::models::Flashcard>>> {
-    Ok(Json(st.db.list_flashcards()?))
+    Ok(Json(db.list_flashcards()?))
 }
 
 async fn create_flashcard(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     Json(req): Json<CreateFlashcardRequest>,
 ) -> AppResult<(StatusCode, Json<crate::models::Flashcard>)> {
-    Ok((StatusCode::CREATED, Json(st.db.create_flashcard(req)?)))
+    Ok((StatusCode::CREATED, Json(db.create_flashcard(req)?)))
 }
 
 async fn review_flashcard(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     Path(id): Path<String>,
     Json(req): Json<ReviewFlashcardRequest>,
 ) -> AppResult<Json<crate::models::Flashcard>> {
-    Ok(Json(st.db.review_flashcard(&id, req.quality)?))
+    let card = db.review_flashcard(&id, req.quality)?;
+    let _ = db.record_academic_activity(RecordActivityRequest {
+        action: "flashcard".into(),
+        minutes: None,
+        double_reward: Some(false),
+    });
+    Ok(Json(card))
 }
 
 async fn delete_flashcard(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     Path(id): Path<String>,
 ) -> AppResult<StatusCode> {
-    st.db.delete_flashcard(&id)?;
+    db.delete_flashcard(&id)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 // Notifications & SSE
 async fn list_notifications(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
 ) -> AppResult<Json<Vec<NotificationItem>>> {
-    Ok(Json(st.db.list_notifications()?))
+    Ok(Json(db.list_notifications()?))
 }
 
 #[derive(Deserialize)]
@@ -884,20 +1109,20 @@ struct MarkReadBody {
 }
 
 async fn mark_notifications_read(
-    State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
     Json(body): Json<MarkReadBody>,
 ) -> AppResult<Json<serde_json::Value>> {
-    st.db.mark_notifications_read(body.id.as_deref())?;
+    db.mark_notifications_read(body.id.as_deref())?;
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn send_test_notification(
     State(st): State<AppState>,
+    ScopedDb(db): ScopedDb,
 ) -> AppResult<Json<NotificationItem>> {
     let dedup = format!("test:{}", Uuid::new_v4());
     let now = Utc::now().format("%H:%M").to_string();
-    let item = st
-        .db
+    let item = db
         .insert_notification_if_new(
             &dedup,
             "system",

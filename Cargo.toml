@@ -1,8 +1,8 @@
 [package]
 name = "ateneo"
-version = "1.0.0"
+version = "2.2.0"
 edition = "2021"
-description = "Sistema Académico Personal en Rust — Horarios inteligentes con OCR, agenda por voz NLP, sincronización nativa de calendario y herramientas universitarias."
+description = "Ateneo — Tu Compañero Universitario Lofi en Rust: horarios inteligentes, voz a calendario, Arcade Estudiantil, rachas y tienda Lofi, mascota interactiva, salas con amigos y analítica académica."
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart", "macros"] }

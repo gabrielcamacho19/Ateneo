@@ -1,3 +1,8 @@
+mod auth_store;
+mod catalog_store;
+mod gamification_store;
+mod social_store;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -10,19 +15,22 @@ use uuid::Uuid;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     parse_hhmm_to_minutes, pick_course_color, weekday_name_es, AcademicEvent,
-    AcademicOverviewGrades, AcademicTask, BulkImportScheduleRequest, ChecklistItem, ConflictInfo,
-    Course, CourseStudyStat, CreateCourseRequest, CreateEventRequest, CreateFlashcardRequest,
-    CreateGradeItemRequest, CreateScheduleBlockRequest, CreateSemesterRequest,
-    CreateStudySessionRequest, CreateTaskRequest, DashboardSnapshot, Flashcard, FullBackupPayload,
+    AcademicOverviewGrades, AcademicTask, BulkImportScheduleRequest, ChecklistItem,
+    ClearScheduleResponse, ConflictInfo, Course, CourseStudyStat, CreateCourseRequest,
+    CreateEventRequest, CreateFlashcardRequest, CreateGradeItemRequest,
+    CreateScheduleBlockRequest, CreateSemesterRequest, CreateStudySessionRequest,
+    CreateTaskRequest, DashboardSnapshot, DuplicateSemesterRequest, Flashcard, FullBackupPayload,
     GradeItem, NextClassInfo, NotificationItem, NotificationPreferences, ScheduleBlock, Semester,
-    StudyNote, StudySession, UpdateCourseRequest, UpdateEventRequest, UpdateGradeItemRequest,
-    UpdateNotificationPrefsRequest, UpdateTaskRequest, UpsertNoteRequest, VoiceCapture,
+    SemesterSummary, StudyNote, StudySession, UpdateCourseRequest, UpdateEventRequest,
+    UpdateGradeItemRequest, UpdateNotificationPrefsRequest, UpdateTaskRequest, UpsertNoteRequest,
+    VoiceCapture,
 };
 use crate::study::{apply_sm2_review, compute_academic_overview};
 
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    user_id: String,
 }
 
 impl Database {
@@ -36,6 +44,7 @@ impl Database {
         let conn = Connection::open(path)?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            user_id: "default".to_string(),
         };
         db.init_schema()?;
         Ok(db)
@@ -45,12 +54,24 @@ impl Database {
         let conn = Connection::open_in_memory()?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            user_id: "default".to_string(),
         };
         db.init_schema()?;
         Ok(db)
     }
 
-    fn lock(&self) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
+    pub fn for_user(&self, user_id: impl Into<String>) -> Self {
+        Self {
+            conn: self.conn.clone(),
+            user_id: user_id.into(),
+        }
+    }
+
+    pub fn user_id(&self) -> &str {
+        &self.user_id
+    }
+
+    pub(super) fn lock(&self) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
         self.conn
             .lock()
             .map_err(|_| AppError::Internal("Lock de base de datos envenenado".into()))
@@ -232,8 +253,335 @@ impl Database {
                 read INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS student_profile (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                name TEXT NOT NULL DEFAULT 'Estudiante Ateneo',
+                friend_code TEXT NOT NULL,
+                university TEXT NOT NULL DEFAULT 'Universidad',
+                major TEXT NOT NULL DEFAULT 'Ingeniería de Sistemas',
+                avatar_color TEXT NOT NULL DEFAULT '#1E4D6B',
+                status TEXT NOT NULL DEFAULT 'disponible',
+                status_message TEXT NOT NULL DEFAULT 'Enfocado en el semestre',
+                weekly_goal_minutes INTEGER NOT NULL DEFAULT 300,
+                social_seeded INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS friends (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                friend_code TEXT NOT NULL DEFAULT '',
+                university TEXT NOT NULL DEFAULT '',
+                major TEXT NOT NULL DEFAULT '',
+                avatar_color TEXT NOT NULL DEFAULT '#2D6A4F',
+                status TEXT NOT NULL DEFAULT 'disponible',
+                status_message TEXT NOT NULL DEFAULT '',
+                weekly_study_minutes INTEGER NOT NULL DEFAULT 0,
+                streak_days INTEGER NOT NULL DEFAULT 0,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS friend_blocks (
+                id TEXT PRIMARY KEY,
+                friend_id TEXT NOT NULL REFERENCES friends(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                course_code TEXT NOT NULL DEFAULT '',
+                day_of_week INTEGER NOT NULL CHECK(day_of_week BETWEEN 1 AND 7),
+                start_time TEXT NOT NULL,
+                end_time TEXT NOT NULL,
+                room TEXT NOT NULL DEFAULT '',
+                color TEXT NOT NULL DEFAULT '#1E4D6B'
+            );
+
+            CREATE TABLE IF NOT EXISTS study_groups (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                course_name TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                color TEXT NOT NULL DEFAULT '#1E4D6B',
+                member_names_json TEXT NOT NULL DEFAULT '[]',
+                due_date TEXT,
+                meeting_spot TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS group_deliverables (
+                id TEXT PRIMARY KEY,
+                group_id TEXT NOT NULL REFERENCES study_groups(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                assignee_name TEXT NOT NULL DEFAULT 'Yo',
+                assignee_color TEXT NOT NULL DEFAULT '#1E4D6B',
+                due_date TEXT,
+                done INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS study_rooms (
+                id TEXT PRIMARY KEY,
+                code TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                course_name TEXT NOT NULL DEFAULT 'Estudio general',
+                host_name TEXT NOT NULL DEFAULT 'Yo',
+                timer_state TEXT NOT NULL DEFAULT 'idle',
+                timer_duration_secs INTEGER NOT NULL DEFAULT 1500,
+                timer_started_at TEXT,
+                timer_remaining_secs INTEGER NOT NULL DEFAULT 1500,
+                participants_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS room_messages (
+                id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL REFERENCES study_rooms(id) ON DELETE CASCADE,
+                sender_name TEXT NOT NULL,
+                sender_color TEXT NOT NULL DEFAULT '#1E4D6B',
+                kind TEXT NOT NULL DEFAULT 'chat',
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS room_goals (
+                id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL REFERENCES study_rooms(id) ON DELETE CASCADE,
+                owner_name TEXT NOT NULL,
+                text TEXT NOT NULL,
+                done INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS catalog_courses (
+                id TEXT PRIMARY KEY,
+                university TEXT NOT NULL DEFAULT 'Pontificia Universidad Javeriana',
+                career_code TEXT NOT NULL,
+                career TEXT NOT NULL,
+                course_id TEXT NOT NULL,
+                catalog_nbr TEXT NOT NULL,
+                name TEXT NOT NULL,
+                acad_org_code TEXT NOT NULL,
+                acad_org TEXT NOT NULL,
+                credits REAL NOT NULL DEFAULT 0.0,
+                offer_nbr TEXT NOT NULL DEFAULT '1',
+                is_open INTEGER NOT NULL DEFAULT 1,
+                search_norm TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_catalog_career ON catalog_courses(career_code);
+            CREATE INDEX IF NOT EXISTS idx_catalog_org ON catalog_courses(acad_org_code);
+            CREATE INDEX IF NOT EXISTS idx_catalog_open ON catalog_courses(is_open);
+            CREATE INDEX IF NOT EXISTS idx_catalog_course_id ON catalog_courses(course_id);
+
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                username TEXT NOT NULL UNIQUE,
+                username_lower TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL,
+                university TEXT NOT NULL DEFAULT '',
+                major TEXT NOT NULL DEFAULT '',
+                avatar_color TEXT NOT NULL DEFAULT '#1E4D6B',
+                friend_code TEXT NOT NULL UNIQUE,
+                schedule_visibility TEXT NOT NULL DEFAULT 'friends',
+                password_salt TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                token TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+            CREATE TABLE IF NOT EXISTS user_profiles (
+                user_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT 'Estudiante Ateneo',
+                friend_code TEXT NOT NULL,
+                university TEXT NOT NULL DEFAULT 'Universidad',
+                major TEXT NOT NULL DEFAULT 'Ingeniería de Sistemas',
+                avatar_color TEXT NOT NULL DEFAULT '#1E4D6B',
+                status TEXT NOT NULL DEFAULT 'disponible',
+                status_message TEXT NOT NULL DEFAULT 'Enfocado en el semestre',
+                weekly_goal_minutes INTEGER NOT NULL DEFAULT 300,
+                schedule_visibility TEXT NOT NULL DEFAULT 'friends',
+                social_seeded INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS friend_circles (
+                id TEXT PRIMARY KEY,
+                owner_user_id TEXT NOT NULL DEFAULT 'default',
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                color TEXT NOT NULL DEFAULT '#1E4D6B',
+                friend_ids_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_friend_circles_owner ON friend_circles(owner_user_id);
+
+            CREATE TABLE IF NOT EXISTS friend_assignments (
+                id TEXT PRIMARY KEY,
+                owner_user_id TEXT NOT NULL DEFAULT 'default',
+                creator_name TEXT NOT NULL DEFAULT 'Yo',
+                title TEXT NOT NULL,
+                purpose TEXT NOT NULL DEFAULT 'socializar',
+                day_of_week INTEGER NOT NULL CHECK(day_of_week BETWEEN 1 AND 7),
+                event_date TEXT NOT NULL,
+                start_time TEXT NOT NULL,
+                end_time TEXT NOT NULL,
+                location TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                recurrence TEXT NOT NULL DEFAULT 'once',
+                friend_ids_json TEXT NOT NULL DEFAULT '[]',
+                participant_user_ids_json TEXT NOT NULL DEFAULT '[]',
+                participants_json TEXT NOT NULL DEFAULT '[]',
+                add_to_schedule INTEGER NOT NULL DEFAULT 1,
+                event_id TEXT,
+                schedule_block_id TEXT,
+                color TEXT NOT NULL DEFAULT '#2D6A4F',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_friend_assignments_owner ON friend_assignments(owner_user_id);
+
+            CREATE TABLE IF NOT EXISTS user_gamification (
+                user_id TEXT PRIMARY KEY,
+                xp INTEGER NOT NULL DEFAULT 0,
+                coins INTEGER NOT NULL DEFAULT 80,
+                streak_days INTEGER NOT NULL DEFAULT 0,
+                longest_streak INTEGER NOT NULL DEFAULT 0,
+                last_active_date TEXT,
+                streak_freezes INTEGER NOT NULL DEFAULT 1,
+                streak_frozen_dates_json TEXT NOT NULL DEFAULT '[]',
+                arcade_bonus_tokens INTEGER NOT NULL DEFAULT 1,
+                daily_arcade_date TEXT,
+                daily_arcade_full_plays INTEGER NOT NULL DEFAULT 0,
+                xp_boost_remaining INTEGER NOT NULL DEFAULT 0,
+                equipped_pet TEXT NOT NULL DEFAULT 'gato',
+                equipped_accessory TEXT NOT NULL DEFAULT 'none',
+                equipped_frame TEXT NOT NULL DEFAULT 'none',
+                equipped_title TEXT NOT NULL DEFAULT 'none',
+                equipped_scene TEXT NOT NULL DEFAULT 'sunset_window',
+                total_pomodoros INTEGER NOT NULL DEFAULT 0,
+                total_tasks_done INTEGER NOT NULL DEFAULT 0,
+                total_flashcards_reviewed INTEGER NOT NULL DEFAULT 0,
+                total_games_played INTEGER NOT NULL DEFAULT 0,
+                squad_claimed_week TEXT,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS daily_quests (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                period TEXT NOT NULL,
+                period_key TEXT NOT NULL,
+                code TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                icon TEXT NOT NULL,
+                target INTEGER NOT NULL,
+                progress INTEGER NOT NULL DEFAULT 0,
+                reward_xp INTEGER NOT NULL,
+                reward_coins INTEGER NOT NULL,
+                claimed INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                UNIQUE(user_id, period, period_key, code)
+            );
+            CREATE INDEX IF NOT EXISTS idx_daily_quests_user ON daily_quests(user_id, period_key);
+
+            CREATE TABLE IF NOT EXISTS user_achievements (
+                user_id TEXT NOT NULL,
+                code TEXT NOT NULL,
+                unlocked_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, code)
+            );
+
+            CREATE TABLE IF NOT EXISTS user_inventory (
+                user_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                category TEXT NOT NULL,
+                quantity INTEGER NOT NULL DEFAULT 1,
+                acquired_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, item_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS minigame_scores (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                game_id TEXT NOT NULL,
+                score INTEGER NOT NULL,
+                accuracy INTEGER NOT NULL DEFAULT 0,
+                max_combo INTEGER NOT NULL DEFAULT 0,
+                moves INTEGER NOT NULL DEFAULT 0,
+                won INTEGER NOT NULL DEFAULT 1,
+                duration_secs INTEGER NOT NULL DEFAULT 0,
+                played_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_minigame_scores_user ON minigame_scores(user_id, game_id);
+
+            CREATE TABLE IF NOT EXISTS daily_checkins (
+                user_id TEXT NOT NULL,
+                checkin_date TEXT NOT NULL,
+                cycle_day INTEGER NOT NULL,
+                coins_awarded INTEGER NOT NULL,
+                xp_awarded INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, checkin_date)
+            );
+
+            CREATE TABLE IF NOT EXISTS daily_wordle_runs (
+                user_id TEXT NOT NULL,
+                wordle_date TEXT NOT NULL,
+                completed INTEGER NOT NULL DEFAULT 0,
+                won INTEGER NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                guesses_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, wordle_date)
+            );
             "#,
         )?;
+
+        // Safe additive column migrations for existing databases
+        ensure_column(&conn, "semesters", "owner_user_id", "TEXT NOT NULL DEFAULT 'default'")?;
+        ensure_column(&conn, "friends", "owner_user_id", "TEXT NOT NULL DEFAULT 'default'")?;
+        ensure_column(&conn, "friends", "linked_user_id", "TEXT")?;
+        ensure_column(&conn, "study_groups", "owner_user_id", "TEXT NOT NULL DEFAULT 'default'")?;
+        ensure_column(&conn, "study_rooms", "owner_user_id", "TEXT NOT NULL DEFAULT 'default'")?;
+        ensure_column(&conn, "study_sessions", "owner_user_id", "TEXT NOT NULL DEFAULT 'default'")?;
+        ensure_column(&conn, "notes", "owner_user_id", "TEXT NOT NULL DEFAULT 'default'")?;
+        ensure_column(&conn, "flashcards", "owner_user_id", "TEXT NOT NULL DEFAULT 'default'")?;
+        ensure_column(&conn, "voice_captures", "owner_user_id", "TEXT NOT NULL DEFAULT 'default'")?;
+        ensure_column(&conn, "notifications", "owner_user_id", "TEXT NOT NULL DEFAULT 'default'")?;
+        ensure_column(&conn, "student_profile", "schedule_visibility", "TEXT NOT NULL DEFAULT 'friends'")?;
+
+        // Ensure default student_profile row exists
+        let prof_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM student_profile WHERE id = 1", [], |r| {
+                r.get(0)
+            })?;
+        if prof_count == 0 {
+            let fcode = format!("ATENEO-{}", generate_token(4).to_uppercase());
+            conn.execute(
+                "INSERT INTO student_profile (id, friend_code) VALUES (1, ?1)",
+                params![fcode],
+            )?;
+        }
+
+        // Sync default profile into user_profiles('default') if absent
+        let def_up: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM user_profiles WHERE user_id = 'default'",
+            [],
+            |r| r.get(0),
+        )?;
+        if def_up == 0 {
+            conn.execute(
+                r#"INSERT INTO user_profiles
+                   (user_id, name, friend_code, university, major, avatar_color, status, status_message, weekly_goal_minutes, schedule_visibility, social_seeded)
+                   SELECT 'default', name, friend_code, university, major, avatar_color, status, status_message, weekly_goal_minutes, schedule_visibility, social_seeded
+                   FROM student_profile WHERE id = 1"#,
+                [],
+            )?;
+        }
 
         // Ensure default notification_prefs row exists
         let pref_count: i64 =
@@ -248,9 +596,12 @@ impl Database {
             )?;
         }
 
-        // Ensure an active semester exists
-        let sem_count: i64 =
-            conn.query_row("SELECT COUNT(*) FROM semesters", [], |r| r.get(0))?;
+        // Ensure an active semester exists for default workspace
+        let sem_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM semesters WHERE owner_user_id = 'default'",
+            [],
+            |r| r.get(0),
+        )?;
         if sem_count == 0 {
             let now = Utc::now();
             let start = now.date_naive() - Duration::days(14);
@@ -259,8 +610,8 @@ impl Database {
             let period = if now.month() <= 6 { "1" } else { "2" };
             let sem_id = Uuid::new_v4().to_string();
             conn.execute(
-                r#"INSERT INTO semesters (id, name, start_date, end_date, timezone, grade_scale_max, passing_grade, is_active, created_at)
-                   VALUES (?1, ?2, ?3, ?4, 'America/Bogota', 5.0, 3.0, 1, ?5)"#,
+                r#"INSERT INTO semesters (id, owner_user_id, name, start_date, end_date, timezone, grade_scale_max, passing_grade, is_active, created_at)
+                   VALUES (?1, 'default', ?2, ?3, ?4, 'America/Bogota', 5.0, 3.0, 1, ?5)"#,
                 params![
                     sem_id,
                     format!("Semestre {year}-{period}"),
@@ -280,37 +631,109 @@ impl Database {
 
     pub fn get_active_semester(&self) -> AppResult<Semester> {
         let conn = self.lock()?;
+        let found = conn
+            .query_row(
+                r#"SELECT id, name, start_date, end_date, timezone, grade_scale_max, passing_grade, is_active, created_at
+                   FROM semesters WHERE owner_user_id = ?1 ORDER BY is_active DESC, created_at DESC LIMIT 1"#,
+                params![self.user_id],
+                row_to_semester,
+            )
+            .optional()?;
+        if let Some(sem) = found {
+            return Ok(sem);
+        }
+        // Automatically initialize a fresh semester for this user if none exist
+        let now = Utc::now();
+        let start = now.date_naive() - Duration::days(7);
+        let end = start + Duration::days(126);
+        let year = now.year();
+        let period = if now.month() <= 6 { "1" } else { "2" };
+        let sem_id = Uuid::new_v4().to_string();
+        conn.execute(
+            r#"INSERT INTO semesters (id, owner_user_id, name, start_date, end_date, timezone, grade_scale_max, passing_grade, is_active, created_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, 'America/Bogota', 5.0, 3.0, 1, ?6)"#,
+            params![
+                sem_id,
+                self.user_id,
+                format!("Semestre {year}-{period}"),
+                start.format("%Y-%m-%d").to_string(),
+                end.format("%Y-%m-%d").to_string(),
+                now.to_rfc3339()
+            ],
+        )?;
         conn.query_row(
             r#"SELECT id, name, start_date, end_date, timezone, grade_scale_max, passing_grade, is_active, created_at
-               FROM semesters ORDER BY is_active DESC, created_at DESC LIMIT 1"#,
-            [],
+               FROM semesters WHERE id = ?1"#,
+            params![sem_id],
             row_to_semester,
         )
         .map_err(AppError::from)
     }
 
     pub fn list_semesters(&self) -> AppResult<Vec<Semester>> {
+        let _ = self.get_active_semester()?;
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             r#"SELECT id, name, start_date, end_date, timezone, grade_scale_max, passing_grade, is_active, created_at
-               FROM semesters ORDER BY is_active DESC, created_at DESC"#,
+               FROM semesters WHERE owner_user_id = ?1 ORDER BY is_active DESC, created_at DESC"#,
         )?;
         let rows = stmt
-            .query_map([], row_to_semester)?
+            .query_map(params![self.user_id], row_to_semester)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
+    pub fn list_semester_summaries(&self) -> AppResult<Vec<SemesterSummary>> {
+        let semesters = self.list_semesters()?;
+        let mut out = Vec::with_capacity(semesters.len());
+        for sem in semesters {
+            let blocks = self.list_schedule_blocks(Some(&sem.id))?;
+            let courses = self.list_courses(Some(&sem.id))?;
+            let events = self.list_events(Some(&sem.id))?;
+            let mut days_counts = [0usize; 7];
+            let mut total_mins = 0i64;
+            for b in &blocks {
+                if (1..=7).contains(&b.day_of_week) {
+                    days_counts[(b.day_of_week - 1) as usize] += 1;
+                }
+                if let (Some(s), Some(e)) = (
+                    parse_hhmm_to_minutes(&b.start_time),
+                    parse_hhmm_to_minutes(&b.end_time),
+                ) {
+                    total_mins += (e - s).max(0) as i64;
+                }
+            }
+            let total_credits: f64 = courses.iter().map(|c| c.credits).sum();
+            out.push(SemesterSummary {
+                semester: sem,
+                block_count: blocks.len(),
+                course_count: courses.len(),
+                event_count: events.len(),
+                weekly_hours: ((total_mins as f64 / 60.0) * 10.0).round() / 10.0,
+                total_credits: (total_credits * 10.0).round() / 10.0,
+                days_counts,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn create_semester(&self, req: CreateSemesterRequest) -> AppResult<Semester> {
+        if req.name.trim().is_empty() {
+            return Err(AppError::BadRequest("El nombre del semestre es obligatorio".into()));
+        }
         let conn = self.lock()?;
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
-        conn.execute("UPDATE semesters SET is_active = 0", [])?;
         conn.execute(
-            r#"INSERT INTO semesters (id, name, start_date, end_date, timezone, grade_scale_max, passing_grade, is_active, created_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)"#,
+            "UPDATE semesters SET is_active = 0 WHERE owner_user_id = ?1",
+            params![self.user_id],
+        )?;
+        conn.execute(
+            r#"INSERT INTO semesters (id, owner_user_id, name, start_date, end_date, timezone, grade_scale_max, passing_grade, is_active, created_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9)"#,
             params![
                 id,
+                self.user_id,
                 req.name.trim(),
                 req.start_date,
                 req.end_date,
@@ -332,13 +755,23 @@ impl Database {
     pub fn activate_semester(&self, id: &str) -> AppResult<Semester> {
         let conn = self.lock()?;
         let exists: Option<String> = conn
-            .query_row("SELECT id FROM semesters WHERE id = ?1", params![id], |r| r.get(0))
+            .query_row(
+                "SELECT id FROM semesters WHERE id = ?1 AND owner_user_id = ?2",
+                params![id, self.user_id],
+                |r| r.get(0),
+            )
             .optional()?;
         if exists.is_none() {
             return Err(AppError::NotFound(format!("Semestre {id}")));
         }
-        conn.execute("UPDATE semesters SET is_active = 0", [])?;
-        conn.execute("UPDATE semesters SET is_active = 1 WHERE id = ?1", params![id])?;
+        conn.execute(
+            "UPDATE semesters SET is_active = 0 WHERE owner_user_id = ?1",
+            params![self.user_id],
+        )?;
+        conn.execute(
+            "UPDATE semesters SET is_active = 1 WHERE id = ?1 AND owner_user_id = ?2",
+            params![id, self.user_id],
+        )?;
         conn.query_row(
             r#"SELECT id, name, start_date, end_date, timezone, grade_scale_max, passing_grade, is_active, created_at
                FROM semesters WHERE id = ?1"#,
@@ -346,6 +779,120 @@ impl Database {
             row_to_semester,
         )
         .map_err(AppError::from)
+    }
+
+    pub fn delete_semester(&self, id: &str) -> AppResult<Semester> {
+        {
+            let conn = self.lock()?;
+            let affected = conn.execute(
+                "DELETE FROM semesters WHERE id = ?1 AND owner_user_id = ?2",
+                params![id, self.user_id],
+            )?;
+            if affected == 0 {
+                return Err(AppError::NotFound(format!("Semestre {id}")));
+            }
+        }
+        // Ensure another semester is active (or create a fresh empty one if it was the last)
+        let next_active = self.get_active_semester()?;
+        if !next_active.is_active {
+            return self.activate_semester(&next_active.id);
+        }
+        Ok(next_active)
+    }
+
+    pub fn duplicate_semester(
+        &self,
+        source_id: &str,
+        req: DuplicateSemesterRequest,
+    ) -> AppResult<Semester> {
+        let src_sem = self
+            .list_semesters()?
+            .into_iter()
+            .find(|s| s.id == source_id)
+            .ok_or_else(|| AppError::NotFound(format!("Semestre {source_id}")))?;
+        let new_sem = self.create_semester(CreateSemesterRequest {
+            name: req.name,
+            start_date: req.start_date,
+            end_date: req.end_date,
+            timezone: Some(src_sem.timezone),
+            grade_scale_max: Some(src_sem.grade_scale_max),
+            passing_grade: Some(src_sem.passing_grade),
+        })?;
+
+        let mut course_id_map = std::collections::HashMap::new();
+        if req.copy_courses.unwrap_or(true) {
+            for c in self.list_courses(Some(source_id))? {
+                let created = self.create_course(CreateCourseRequest {
+                    semester_id: Some(new_sem.id.clone()),
+                    code: Some(c.code),
+                    name: c.name,
+                    professor: Some(c.professor),
+                    room: Some(c.room),
+                    credits: Some(c.credits),
+                    color: Some(c.color),
+                    max_absences: Some(c.max_absences),
+                    target_grade: Some(c.target_grade),
+                    notes_summary: Some(c.notes_summary),
+                })?;
+                course_id_map.insert(c.id, created.id);
+            }
+        }
+
+        if req.copy_schedule.unwrap_or(true) {
+            for b in self.list_schedule_blocks(Some(source_id))? {
+                let mapped_cid = b
+                    .course_id
+                    .as_ref()
+                    .and_then(|old| course_id_map.get(old).cloned());
+                let _ = self.create_schedule_block(CreateScheduleBlockRequest {
+                    semester_id: Some(new_sem.id.clone()),
+                    course_id: mapped_cid,
+                    title: b.title,
+                    course_code: Some(b.course_code),
+                    day_of_week: b.day_of_week,
+                    start_time: b.start_time,
+                    end_time: b.end_time,
+                    room: Some(b.room),
+                    professor: Some(b.professor),
+                    block_type: Some(b.block_type),
+                    color: Some(b.color),
+                    notes: Some(b.notes),
+                });
+            }
+        }
+
+        Ok(new_sem)
+    }
+
+    pub fn clear_semester_schedule(
+        &self,
+        semester_id: Option<&str>,
+        include_courses: bool,
+    ) -> AppResult<ClearScheduleResponse> {
+        let sem_id = match semester_id {
+            Some(s) => {
+                // Verify ownership
+                let owns = self.list_semesters()?.into_iter().any(|x| x.id == s);
+                if !owns {
+                    return Err(AppError::NotFound(format!("Semestre {s}")));
+                }
+                s.to_string()
+            }
+            None => self.get_active_semester()?.id,
+        };
+        let conn = self.lock()?;
+        let deleted_blocks =
+            conn.execute("DELETE FROM schedule_blocks WHERE semester_id = ?1", params![sem_id])?;
+        let deleted_courses = if include_courses {
+            conn.execute("DELETE FROM courses WHERE semester_id = ?1", params![sem_id])?
+        } else {
+            0
+        };
+        Ok(ClearScheduleResponse {
+            semester_id: sem_id,
+            deleted_blocks,
+            deleted_courses,
+        })
     }
 
     // -------------------------------------------------------------------------
@@ -826,10 +1373,11 @@ impl Database {
         let conn = self.lock()?;
         conn.execute(
             r#"INSERT INTO voice_captures
-               (id, transcript, audio_filename, audio_url, duration_secs, event_id, parsed_summary, confidence, created_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"#,
+               (id, owner_user_id, transcript, audio_filename, audio_url, duration_secs, event_id, parsed_summary, confidence, created_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"#,
             params![
                 id,
+                self.user_id,
                 transcript,
                 audio_filename,
                 audio_url,
@@ -857,10 +1405,10 @@ impl Database {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             r#"SELECT id, transcript, audio_filename, audio_url, duration_secs, event_id, parsed_summary, confidence, created_at
-               FROM voice_captures ORDER BY created_at DESC LIMIT 40"#,
+               FROM voice_captures WHERE owner_user_id = ?1 ORDER BY created_at DESC LIMIT 40"#,
         )?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(params![self.user_id], |r| {
                 Ok(VoiceCapture {
                     id: r.get(0)?,
                     transcript: r.get(1)?,
@@ -1190,10 +1738,10 @@ impl Database {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             r#"SELECT id, course_id, course_name, mode, duration_minutes, notes, completed_at
-               FROM study_sessions ORDER BY completed_at DESC LIMIT 100"#,
+               FROM study_sessions WHERE owner_user_id = ?1 ORDER BY completed_at DESC LIMIT 100"#,
         )?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(params![self.user_id], |r| {
                 Ok(StudySession {
                     id: r.get(0)?,
                     course_id: r.get(1)?,
@@ -1215,10 +1763,11 @@ impl Database {
         let course_name = req.course_name.unwrap_or_else(|| "Estudio general".into());
         let mode = req.mode.unwrap_or_else(|| "pomodoro".into());
         conn.execute(
-            r#"INSERT INTO study_sessions (id, course_id, course_name, mode, duration_minutes, notes, completed_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"#,
+            r#"INSERT INTO study_sessions (id, owner_user_id, course_id, course_name, mode, duration_minutes, notes, completed_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"#,
             params![
                 id,
+                self.user_id,
                 req.course_id,
                 course_name,
                 mode,
@@ -1242,10 +1791,10 @@ impl Database {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             r#"SELECT id, course_id, course_name, title, content, tags_json, pinned, updated_at
-               FROM notes ORDER BY pinned DESC, updated_at DESC"#,
+               FROM notes WHERE owner_user_id = ?1 ORDER BY pinned DESC, updated_at DESC"#,
         )?;
         let rows = stmt
-            .query_map([], row_to_note)?
+            .query_map(params![self.user_id], row_to_note)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -1256,8 +1805,8 @@ impl Database {
         let tags_json = serde_json::to_string(&req.tags.unwrap_or_default()).unwrap_or_else(|_| "[]".into());
         let conn = self.lock()?;
         conn.execute(
-            r#"INSERT INTO notes (id, course_id, course_name, title, content, tags_json, pinned, updated_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            r#"INSERT INTO notes (id, owner_user_id, course_id, course_name, title, content, tags_json, pinned, updated_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                ON CONFLICT(id) DO UPDATE SET
                    course_id=excluded.course_id,
                    course_name=excluded.course_name,
@@ -1268,6 +1817,7 @@ impl Database {
                    updated_at=excluded.updated_at"#,
             params![
                 id,
+                self.user_id,
                 req.course_id,
                 req.course_name.unwrap_or_else(|| "General".into()),
                 req.title.trim(),
@@ -1288,7 +1838,10 @@ impl Database {
 
     pub fn delete_note(&self, id: &str) -> AppResult<()> {
         let conn = self.lock()?;
-        conn.execute("DELETE FROM notes WHERE id = ?1", params![id])?;
+        conn.execute(
+            "DELETE FROM notes WHERE id = ?1 AND owner_user_id = ?2",
+            params![id, self.user_id],
+        )?;
         Ok(())
     }
 
@@ -1296,10 +1849,10 @@ impl Database {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             r#"SELECT id, course_id, course_name, front, back, repetitions, ease_factor, interval_days, next_review, created_at
-               FROM flashcards ORDER BY next_review ASC, created_at DESC"#,
+               FROM flashcards WHERE owner_user_id = ?1 ORDER BY next_review ASC, created_at DESC"#,
         )?;
         let rows = stmt
-            .query_map([], row_to_flashcard)?
+            .query_map(params![self.user_id], row_to_flashcard)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -1313,10 +1866,11 @@ impl Database {
         let today = now.date_naive().format("%Y-%m-%d").to_string();
         let conn = self.lock()?;
         conn.execute(
-            r#"INSERT INTO flashcards (id, course_id, course_name, front, back, repetitions, ease_factor, interval_days, next_review, created_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, 0, 2.5, 0, ?6, ?7)"#,
+            r#"INSERT INTO flashcards (id, owner_user_id, course_id, course_name, front, back, repetitions, ease_factor, interval_days, next_review, created_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 2.5, 0, ?7, ?8)"#,
             params![
                 id,
+                self.user_id,
                 req.course_id,
                 req.course_name.unwrap_or_else(|| "General".into()),
                 req.front.trim(),
@@ -1457,9 +2011,20 @@ impl Database {
         let conn = self.lock()?;
         let inserted = conn.execute(
             r#"INSERT OR IGNORE INTO notifications
-               (id, dedup_key, kind, title, body, scheduled_for, lead_minutes, reference_id, read, created_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)"#,
-            params![id, dedup_key, kind, title, body, scheduled_for, lead_minutes, reference_id, now],
+               (id, owner_user_id, dedup_key, kind, title, body, scheduled_for, lead_minutes, reference_id, read, created_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10)"#,
+            params![
+                id,
+                self.user_id,
+                dedup_key,
+                kind,
+                title,
+                body,
+                scheduled_for,
+                lead_minutes,
+                reference_id,
+                now
+            ],
         )?;
         if inserted == 0 {
             return Ok(None);
@@ -1481,10 +2046,10 @@ impl Database {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             r#"SELECT id, kind, title, body, scheduled_for, lead_minutes, reference_id, read, created_at
-               FROM notifications ORDER BY created_at DESC LIMIT 50"#,
+               FROM notifications WHERE owner_user_id = ?1 ORDER BY created_at DESC LIMIT 50"#,
         )?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(params![self.user_id], |r| {
                 Ok(NotificationItem {
                     id: r.get(0)?,
                     kind: r.get(1)?,
@@ -1505,10 +2070,16 @@ impl Database {
         let conn = self.lock()?;
         match id {
             Some(nid) => {
-                conn.execute("UPDATE notifications SET read = 1 WHERE id = ?1", params![nid])?;
+                conn.execute(
+                    "UPDATE notifications SET read = 1 WHERE id = ?1 AND owner_user_id = ?2",
+                    params![nid, self.user_id],
+                )?;
             }
             None => {
-                conn.execute("UPDATE notifications SET read = 1", [])?;
+                conn.execute(
+                    "UPDATE notifications SET read = 1 WHERE owner_user_id = ?1",
+                    params![self.user_id],
+                )?;
             }
         }
         Ok(())
@@ -1680,16 +2251,16 @@ impl Database {
         let tz: Tz = sem.timezone.parse().unwrap_or(chrono_tz::America::Bogota);
         let today = Utc::now().with_timezone(&tz).date_naive();
 
-        // Clear current semester items before seeding
+        // Clear current semester items before seeding (scoped to current user)
         {
             let conn = self.lock()?;
             conn.execute("DELETE FROM schedule_blocks WHERE semester_id = ?1", params![sem.id])?;
             conn.execute("DELETE FROM events WHERE semester_id = ?1", params![sem.id])?;
             conn.execute("DELETE FROM tasks WHERE semester_id = ?1", params![sem.id])?;
             conn.execute("DELETE FROM courses WHERE semester_id = ?1", params![sem.id])?;
-            conn.execute("DELETE FROM flashcards", [])?;
-            conn.execute("DELETE FROM notes", [])?;
-            conn.execute("DELETE FROM study_sessions", [])?;
+            conn.execute("DELETE FROM flashcards WHERE owner_user_id = ?1", params![self.user_id])?;
+            conn.execute("DELETE FROM notes WHERE owner_user_id = ?1", params![self.user_id])?;
+            conn.execute("DELETE FROM study_sessions WHERE owner_user_id = ?1", params![self.user_id])?;
         }
 
         let calc = self.create_course(CreateCourseRequest {
@@ -2009,6 +2580,8 @@ impl Database {
             notes: Some("Implementación árbol AVL".into()),
         })?;
 
+        self.seed_demo_social()?;
+
         Ok(())
     }
 
@@ -2016,7 +2589,7 @@ impl Database {
         let sem = self.get_active_semester()?;
         Ok(FullBackupPayload {
             exported_at: Utc::now().to_rfc3339(),
-            version: "1.0.0".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             semesters: self.list_semesters()?,
             courses: self.list_courses(Some(&sem.id))?,
             schedule_blocks: self.list_schedule_blocks(Some(&sem.id))?,
@@ -2026,6 +2599,9 @@ impl Database {
             study_sessions: self.list_study_sessions()?,
             notes: self.list_notes()?,
             flashcards: self.list_flashcards()?,
+            profile: self.get_profile().ok(),
+            friends: self.list_friends().unwrap_or_default(),
+            study_groups: self.list_study_groups().unwrap_or_default(),
         })
     }
 }
@@ -2188,4 +2764,18 @@ fn generate_token(len: usize) -> String {
     (0..len)
         .map(|_| CHARSET[rng.gen_range(0..CHARSET.len())] as char)
         .collect()
+}
+
+fn ensure_column(conn: &Connection, table: &str, col: &str, col_def: &str) -> AppResult<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == col) {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {col} {col_def}"),
+            [],
+        )?;
+    }
+    Ok(())
 }

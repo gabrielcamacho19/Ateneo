@@ -165,9 +165,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db_path = opts.data_dir.join("ateneo.sqlite");
     let db = Database::open(&db_path)?;
 
+    if let Ok(cat_count) = db.ensure_puj_catalog_loaded() {
+        info!("Catálogo oficial Pontificia Universidad Javeriana listo ({cat_count} asignaturas).");
+    }
+
     if db.list_courses(None)?.is_empty() && db.list_schedule_blocks(None)?.is_empty() {
         info!("Primera ejecución detectada — cargando semestre académico inicial de ejemplo...");
         db.seed_demo_semester()?;
+    } else {
+        db.ensure_initial_social_seed()?;
     }
 
     let (app, notif_tx) = create_app(db.clone(), opts.data_dir.clone(), opts.static_dir);
