@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ateneo-shell-v2';
+const CACHE_NAME = 'ateneo-shell-v5';
 const SHELL_ASSETS = [
   '/',
   '/index.html',
@@ -11,12 +11,22 @@ const SHELL_ASSETS = [
   '/js/api.js',
   '/js/state.js',
   '/js/audio.js',
+  '/js/fx.js',
+  '/js/lofi_mixer.js',
+  '/js/lofi_pet.js',
+  '/js/ui_auth.js',
   '/js/ui_today.js',
   '/js/ui_schedule.js',
+  '/js/ui_semesters.js',
   '/js/ui_voice.js',
   '/js/ui_courses.js',
+  '/js/ui_catalog.js',
   '/js/ui_tasks.js',
   '/js/ui_study.js',
+  '/js/ui_arcade.js',
+  '/js/ui_rewards.js',
+  '/js/ui_roulette.js',
+  '/js/ui_friends.js',
   '/js/ui_sync.js',
   '/js/app.js'
 ];

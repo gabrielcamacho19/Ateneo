@@ -20,17 +20,42 @@ export const BLOCK_TYPE_LABELS = {
   tutoria: 'Tutoría',
   monitoria: 'Monitoría',
   seminario: 'Seminario',
+  social: 'Socializar con amigos',
+  trabajo: 'Trabajo en grupo',
+  estudio: 'Estudio en grupo',
+};
+
+export const PURPOSE_META = {
+  socializar: { label: 'Socializar', icon: '☕', color: '#2D6A4F', tagCls: 'tag-sage' },
+  trabajo: { label: 'Trabajo en grupo', icon: '💼', color: '#1E4D6B', tagCls: 'tag-accent' },
+  estudio: { label: 'Estudio conjunto', icon: '📚', color: '#9A6B2F', tagCls: 'tag-ochre' },
 };
 
 export const PALETTE = [
-  '#1E4D6B', '#2D6A4F', '#C84B31', '#9A6B2F', '#3B5B78',
-  '#7A3B5E', '#2C6E73', '#5B6E2D', '#8A4B2A', '#3D4A6B',
+  '#7C3AED', '#2A8C6B', '#E15B44', '#D97706', '#C026D3',
+  '#B45309', '#0F766E', '#DB2777', '#6D28D9', '#EA580C',
 ];
+
+export const STATUS_META = {
+  disponible: { label: 'Disponible', color: '#2D6A4F' },
+  estudiando: { label: 'Estudiando', color: '#1E4D6B' },
+  en_clase: { label: 'En clase', color: '#9A6B2F' },
+  ocupado: { label: 'Ocupado', color: '#C84B31' },
+};
 
 export const state = {
   route: 'hoy',
+  health: null,
+  authStatus: null,
+  authUser: null,
+  authTab: 'login',
+  guestMode: false,
   dashboard: null,
+  analytics: null,
+  networkInfo: null,
   semesters: [],
+  semesterSummaries: [],
+  previewSemesterId: null,
   courses: [],
   schedule: [],
   events: [],
@@ -43,13 +68,60 @@ export const state = {
   notifications: [],
   notifPrefs: null,
   syncInfo: null,
+  social: null,
+  gamification: null,
+  arcadeActiveGame: null,
+  rewardsTab: 'resumen', // resumen | tienda | logros
+  shopCategory: 'all',
+  wrappedSummary: null,
+  catalogMeta: null,
+  catalogFilters: {
+    q: '',
+    career_code: 'PREG',
+    acad_org_code: '',
+    open_only: true,
+    credits_bucket: '',
+    page: 1,
+  },
+  catalogResults: null,
+  catalogBasket: [], // [{ id, name, course_id, credits, acad_org }]
+  socialTab: 'circulo', // circulo | asignaciones | salas | grupos | reto
+  selectedFriendIds: null, // null -> auto-pick favorites
+  activeCircleId: null,
+  assignmentFilter: 'all', // all | socializar | trabajo | estudio
+  socialMatch: null,
+  socialMinMinutes: 60,
+  activeRoomId: null,
   selectedMobileDay: null,
+  scheduleIncludeSunday: false,
+  scheduleShowEvents: true,
+  scheduleShowFreeGaps: false,
+  scheduleOverlayFriendId: '',
+  whatIfMode: false,
+  whatIfScores: {}, // { [gradeItemId]: number }
+  taskFilterCourse: '',
+  taskFilterPriority: '',
+  taskSearch: '',
   studyTab: 'pomodoro',
   taskViewMode: 'kanban',
   lastVoiceDraft: null,
   lastSavedEventLinks: null,
   pendingScheduleImport: null,
+  pendingImportImageUrl: null,
+  pendingImportSemesterId: null,
+  pendingImportSemesterName: null,
 };
+
+export function initials(name) {
+  const parts = String(name || 'A')
+    .replace(/\(.*?\)/g, '')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (!parts.length) return 'A';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+}
 
 export function esc(str) {
   return String(str ?? '')

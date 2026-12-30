@@ -1,14 +1,17 @@
 <!DOCTYPE html>
-<html lang="es" data-theme="light">
+<html lang="es" data-theme="lofi">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <title>Ateneo — Sistema Académico Personal</title>
-  <meta name="description" content="Organiza tu semestre universitario: sube tu horario en imagen, PDF o Excel, dicta parciales por voz, sincroniza con el calendario de tu computador, iOS o Android y controla tu promedio ponderado.">
-  <meta name="theme-color" content="#1E4D6B">
+  <title>Ateneo — Tu Compañero Universitario</title>
+  <meta name="description" content="Organiza tu semestre universitario: sube una captura de tu horario, dicta parciales por voz, estudia con música Lofi, juega en el Arcade, mantén tu racha y cuadra huecos con tus amigos.">
+  <meta name="theme-color" content="#E15B44">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="Ateneo">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" href="/icons/favicon-64.png" type="image/png" sizes="64x64">
   <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
@@ -16,7 +19,17 @@
   <link rel="stylesheet" href="/css/styles.css">
 </head>
 <body>
-  <div class="app-shell">
+  <!-- Warm Cozy Lofi Ambient Backdrop -->
+  <div class="aurora-backdrop" aria-hidden="true">
+    <div class="aurora-orb aurora-orb-1"></div>
+    <div class="aurora-orb aurora-orb-2"></div>
+    <div class="aurora-orb aurora-orb-3"></div>
+  </div>
+
+  <!-- Auth Gate Overlay (shown when user is not signed in) -->
+  <div id="auth-gate-root" class="hidden"></div>
+
+  <div class="app-shell" id="app-shell">
     <!-- Desktop Left Rail -->
     <aside class="sidebar" id="sidebar" aria-label="Navegación principal">
       <div class="sidebar-header">
@@ -24,9 +37,13 @@
           <img src="/icons/logo-badge.png" alt="Logo de Ateneo" class="brand-mark" width="38" height="38">
           <div class="brand-text">
             <span class="brand-name">Ateneo</span>
-            <span class="brand-sub" id="sidebar-semester-name">Semestre actual</span>
+            <span class="brand-sub">Tu Campus Lofi</span>
           </div>
         </a>
+        <button class="semester-switcher-btn" id="btn-semester-switcher" type="button" title="Cambiar o crear semestre">
+          <span id="sidebar-semester-name">Semestre actual</span>
+          <span class="text-xs muted">▾</span>
+        </button>
       </div>
 
       <div class="sidebar-voice-cta">
@@ -37,7 +54,7 @@
         </button>
       </div>
 
-      <nav class="sidebar-nav" aria-label="Secciones académicas">
+      <nav class="sidebar-nav" aria-label="Secciones universitarias">
         <button class="nav-item active" data-route="hoy" id="nav-hoy" type="button">
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
           <span>Hoy</span>
@@ -46,6 +63,11 @@
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="17" rx="2"/><line x1="3" y1="10" x2="21" y2="10"/><line x1="9" y1="4" x2="9" y2="21"/><line x1="15" y1="4" x2="15" y2="21"/></svg>
           <span>Horario</span>
           <span class="nav-badge" id="badge-schedule"></span>
+        </button>
+        <button class="nav-item" data-route="semestres" id="nav-semestres" type="button">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="7" height="7" rx="1.5"/><rect x="14" y="4" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span>Horarios / Semestres</span>
+          <span class="nav-badge" id="badge-semesters"></span>
         </button>
         <button class="nav-item" data-route="voz" id="nav-voz" type="button">
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
@@ -57,6 +79,11 @@
           <span>Materias y Notas</span>
           <span class="nav-badge" id="badge-gpa"></span>
         </button>
+        <button class="nav-item" data-route="catalogo" id="nav-catalogo" type="button">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 10v6M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/></svg>
+          <span>Catálogo PUJ</span>
+          <span class="nav-badge" id="badge-catalog"></span>
+        </button>
         <button class="nav-item" data-route="tareas" id="nav-tareas" type="button">
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
           <span>Tareas</span>
@@ -64,8 +91,23 @@
         </button>
         <button class="nav-item" data-route="estudio" id="nav-estudio" type="button">
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
-          <span>Estudio</span>
+          <span>Estudio Lofi</span>
           <span class="nav-badge" id="badge-cards"></span>
+        </button>
+        <button class="nav-item" data-route="arcade" id="nav-arcade" type="button">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="4"/><line x1="6" y1="12" x2="10" y2="12"/><line x1="8" y1="10" x2="8" y2="14"/><circle cx="15.5" cy="11" r="1"/><circle cx="17.5" cy="13" r="1"/></svg>
+          <span>Arcade</span>
+          <span class="nav-badge" id="badge-arcade"></span>
+        </button>
+        <button class="nav-item" data-route="recompensas" id="nav-recompensas" type="button">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"/><path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/></svg>
+          <span>Recompensas</span>
+          <span class="nav-badge" id="badge-rewards"></span>
+        </button>
+        <button class="nav-item" data-route="amigos" id="nav-amigos" type="button">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span>Amigos y Salas</span>
+          <span class="nav-badge" id="badge-friends"></span>
         </button>
         <button class="nav-item" data-route="sync" id="nav-sync" type="button">
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
@@ -73,7 +115,14 @@
         </button>
       </nav>
 
+      <div class="sidebar-pomo-pill hidden" id="sidebar-pomo-pill"></div>
       <div class="sidebar-next" id="sidebar-next-class" aria-live="polite"></div>
+
+      <!-- Persistent Cozy Lofi Audio Mini-Deck -->
+      <div class="sidebar-lofi-deck" id="sidebar-lofi-deck"></div>
+
+      <!-- Logged-in Account Strip -->
+      <div class="sidebar-account" id="sidebar-account-box"></div>
 
       <div class="sidebar-footer">
         <button class="icon-btn" id="cmd-palette-trigger" type="button" title="Comando rápido (⌘K / Ctrl+K)">
@@ -86,8 +135,8 @@
             <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
             <span class="notif-dot hidden" id="notif-dot"></span>
           </button>
-          <button class="icon-circle" id="btn-theme-toggle" type="button" title="Cambiar tema claro / oscuro" aria-label="Cambiar tema">
-            <svg class="ico" id="theme-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <button class="icon-circle" id="btn-sfx-toggle" type="button" title="Activar / silenciar sonidos suaves" aria-label="Sonidos de interfaz">
+            <svg class="ico" id="sfx-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
           </button>
         </div>
       </div>
@@ -100,6 +149,7 @@
         <span class="brand-name">Ateneo</span>
       </div>
       <div class="mobile-header-actions">
+        <button class="icon-circle" id="mobile-lofi-btn" type="button" aria-label="Música Lofi" title="Música Lofi">🎧</button>
         <button class="icon-circle" id="mobile-cmd-btn" type="button" aria-label="Buscar o dictar">
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
         </button>
@@ -107,9 +157,7 @@
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
           <span class="notif-dot hidden" id="mobile-notif-dot"></span>
         </button>
-        <button class="icon-circle" id="mobile-theme-btn" type="button" aria-label="Cambiar tema">
-          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
-        </button>
+        <button class="icon-circle" id="mobile-sfx-btn" type="button" aria-label="Sonidos de interfaz" title="Sonidos">🔊</button>
       </div>
     </header>
 
@@ -117,7 +165,7 @@
     <main class="main-content" id="main-view" tabindex="-1">
       <div class="loading-shell">
         <div class="spinner"></div>
-        <p>Cargando tu espacio académico…</p>
+        <p>Preparando tu espacio universitario…</p>
       </div>
     </main>
 
@@ -136,16 +184,19 @@
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
         </span>
       </button>
-      <button class="mobile-tab" data-route="materias" type="button">
-        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
-        <span>Notas</span>
+      <button class="mobile-tab" data-route="arcade" type="button">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="6" width="20" height="12" rx="4"/><line x1="6" y1="12" x2="10" y2="12"/><line x1="8" y1="10" x2="8" y2="14"/><circle cx="15.5" cy="11" r="1"/><circle cx="17.5" cy="13" r="1"/></svg>
+        <span>Arcade</span>
       </button>
-      <button class="mobile-tab" data-route="estudio" type="button">
-        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
-        <span>Estudio</span>
+      <button class="mobile-tab" id="mobile-more-btn" type="button">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg>
+        <span>Más</span>
       </button>
     </nav>
   </div>
+
+  <!-- Immersive Fullscreen Lofi Focus Room Host -->
+  <div id="lofi-immersive-root" class="hidden"></div>
 
   <!-- Notification Slide-over Drawer -->
   <div class="drawer-backdrop hidden" id="notif-drawer-backdrop">
@@ -181,7 +232,7 @@
     <div class="cmd-dialog" role="dialog" aria-label="Paleta de comandos">
       <div class="cmd-input-row">
         <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-        <input type="text" id="cmd-input" placeholder="Busca una materia, salta de vista, o escribe: 'el martes parcial de cálculo 9-11'…" autocomplete="off">
+        <input type="text" id="cmd-input" placeholder="Busca una materia, abre el Arcade, o escribe: 'el martes parcial de cálculo 9-11'…" autocomplete="off">
         <kbd>ESC</kbd>
       </div>
       <div class="cmd-results" id="cmd-results"></div>

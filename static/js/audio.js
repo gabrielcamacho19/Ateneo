@@ -1,7 +1,87 @@
 // Web Audio API waveform visualizer, SpeechRecognition + MediaRecorder capture,
-// synthesized focus ambient sounds (brown noise / rain), and notification chime.
+// synthesized focus ambient sounds, cozy Lofi UI SFX (muteable), and notification chime.
+
+export function isSfxMuted() {
+  return localStorage.getItem('ateneo-sfx-muted') === '1';
+}
+
+export function toggleSfxMuted() {
+  const next = !isSfxMuted();
+  localStorage.setItem('ateneo-sfx-muted', next ? '1' : '0');
+  if (!next) playSfx('check');
+  return next;
+}
+
+export function playSfx(kind = 'check') {
+  if (isSfxMuted()) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+
+    const tone = (freq, startOffset, dur, vol = 0.09, type = 'sine', endFreq = null) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, now + startOffset);
+      if (endFreq) {
+        osc.frequency.exponentialRampToValueAtTime(endFreq, now + startOffset + dur);
+      }
+      gain.gain.setValueAtTime(0.0001, now + startOffset);
+      gain.gain.exponentialRampToValueAtTime(vol, now + startOffset + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + startOffset + dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + startOffset);
+      osc.stop(now + startOffset + dur + 0.02);
+    };
+
+    switch (kind) {
+      case 'check':
+        tone(523.25, 0, 0.14, 0.08, 'triangle');
+        tone(659.25, 0.07, 0.22, 0.09, 'sine');
+        break;
+      case 'coin':
+        tone(783.99, 0, 0.12, 0.08, 'sine');
+        tone(1046.5, 0.07, 0.26, 0.09, 'triangle');
+        break;
+      case 'combo':
+        tone(587.33, 0, 0.1, 0.08, 'triangle');
+        tone(739.99, 0.06, 0.12, 0.08, 'triangle');
+        tone(880.0, 0.12, 0.22, 0.09, 'sine');
+        break;
+      case 'error':
+        tone(240, 0, 0.16, 0.07, 'triangle', 175);
+        break;
+      case 'levelup':
+      case 'chest':
+      case 'win':
+        tone(523.25, 0, 0.14, 0.09, 'triangle');
+        tone(659.25, 0.1, 0.16, 0.09, 'triangle');
+        tone(783.99, 0.2, 0.18, 0.09, 'sine');
+        tone(1046.5, 0.3, 0.36, 0.11, 'sine');
+        break;
+      case 'tick':
+        tone(420, 0, 0.03, 0.05, 'triangle', 260);
+        break;
+      case 'key':
+        tone(310 + Math.random() * 90, 0, 0.035, 0.045, 'triangle', 140);
+        break;
+      default:
+        tone(587.33, 0, 0.18, 0.07, 'sine');
+    }
+    setTimeout(() => {
+      try {
+        ctx.close();
+      } catch {}
+    }, 900);
+  } catch {
+    // autoplay blocked before user gesture
+  }
+}
 
 export function playNotificationChime() {
+  if (isSfxMuted()) return;
   try {
     const ctx = new (window.AudioContext || window.webkitAudioContext)();
     const now = ctx.currentTime;
@@ -30,6 +110,14 @@ export class AmbientFocusAudio {
     this.source = null;
     this.gain = null;
     this.mode = 'off';
+    this.volume = 0.14;
+  }
+
+  setVolume(v) {
+    this.volume = Math.max(0.02, Math.min(0.45, Number(v) || 0.14));
+    if (this.gain) {
+      this.gain.gain.value = this.volume;
+    }
   }
 
   start(mode = 'brown') {
@@ -49,6 +137,17 @@ export class AmbientFocusAudio {
           lastOut = data[i];
           data[i] *= 2.4;
         }
+      } else if (mode === 'library') {
+        // Warm soft library ambience (velvety modulated pink-brown blend)
+        let b0 = 0, b1 = 0, last = 0;
+        for (let i = 0; i < bufferSize; i++) {
+          const white = Math.random() * 2 - 1;
+          b0 = 0.996 * b0 + white * 0.022;
+          b1 = 0.975 * b1 + white * 0.025;
+          last = (last + 0.015 * white) / 1.015;
+          const swell = 0.85 + 0.15 * Math.sin((i / ctx.sampleRate) * 0.8);
+          data[i] = (b0 + b1 * 0.7 + last * 1.4) * 0.55 * swell;
+        }
       } else {
         // Soft rain pink-ish noise
         let b0 = 0, b1 = 0, b2 = 0;
@@ -67,10 +166,10 @@ export class AmbientFocusAudio {
 
       const filter = ctx.createBiquadFilter();
       filter.type = 'lowpass';
-      filter.frequency.value = mode === 'brown' ? 420 : 1200;
+      filter.frequency.value = mode === 'brown' ? 420 : mode === 'library' ? 680 : 1200;
 
       const gain = ctx.createGain();
-      gain.gain.value = 0.14;
+      gain.gain.value = this.volume;
 
       source.connect(filter);
       filter.connect(gain);

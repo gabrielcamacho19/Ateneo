@@ -1,11 +1,11 @@
 {
-  "name": "Ateneo — Sistema Académico Personal",
+  "name": "Ateneo — Tu Compañero Universitario",
   "short_name": "Ateneo",
-  "description": "Organizador universitario inteligente con lectura de horarios, agenda por voz, sincronización de calendario para escritorio, iOS y Android, promedio ponderado y estudio profundo.",
+  "description": "Organiza tu semestre universitario: sube una captura de tu horario, dicta parciales por voz, estudia con ambiente Lofi, juega en el Arcade y cuadra huecos con tus amigos.",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#F6F4EE",
-  "theme_color": "#1E4D6B",
+  "background_color": "#FBF4EB",
+  "theme_color": "#E15B44",
   "orientation": "any",
   "lang": "es-CO",
   "icons": [
@@ -24,8 +24,7 @@
     {
       "src": "/icons/icon.svg",
       "sizes": "any",
-      "type": "image/svg+xml",
-      "purpose": "any"
+      "type": "image/svg+xml"
     }
   ]
 }
